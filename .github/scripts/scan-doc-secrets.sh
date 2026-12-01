@@ -66,11 +66,8 @@ for candidate in "${files_to_check[@]}"; do
 done
 
 if [[ ${#candidate_paths[@]} -eq 0 ]]; then
-  for base in "${scan_paths[@]}"; do
-    if [[ -e "$base" ]]; then
-      candidate_paths+=("$base")
-    fi
-  done
+  # A workflow-only change or manual run must scan the docs, not skip dirs.
+  mapfile -d '' -t candidate_paths < <(git ls-files -z -- "${scan_paths[@]}")
 fi
 
 pattern_file="$(mktemp)"
@@ -89,13 +86,26 @@ https?://[^ \t\n:]+:[^ \t\n@]+@
 EOF
 
 findings=0
+matrix_patch='docs/release/evidence/license-sources/matrix-nse-local/product.patch'
+matrix_patch_sha256='f354fe006653d640b5fc55274425c4af218d2262b089d4eda74fbb0b05452fb1'
 for file in "${candidate_paths[@]}"; do
   [[ -f "$file" ]] || continue
+  exact_matrix_patch=false
+  # The pinned patch has two verified unquoted member assignments, not keys.
+  # Any byte change invalidates the exception; all other matches still fail.
+  if [[ "$file" == "$matrix_patch" ]]; then
+    if patch_digest=$(sha256sum < "$file") && [[ "${patch_digest%% *}" == "$matrix_patch_sha256" ]]; then
+      exact_matrix_patch=true
+    fi
+  fi
 
   while IFS= read -r match; do
     if [[ -n "$match" ]]; then
-      ((findings += 1))
       line_no="${match%%:*}"
+      if [[ "$exact_matrix_patch" == true && ( "$line_no" == 893 || "$line_no" == 895 ) ]]; then
+        continue
+      fi
+      ((findings += 1))
       echo "[Potential secret found] ${file}:${line_no}"
     fi
   done < <(grep -n -E -i -f "$pattern_file" "$file" || true)
