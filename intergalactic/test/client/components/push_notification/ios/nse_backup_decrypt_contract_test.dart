@@ -91,4 +91,25 @@ void main() {
     expect(source, contains('decryptSource = decrypted.source.rawValue'));
     expect(source, contains(r'decrypt=\(decryptSource, privacy: .public)'));
   });
+
+  test('failed local SQL lookup cannot enter backup recovery', () {
+    final decrypt = source.substring(source.indexOf('enum NSEDecrypt'));
+    final localLookup = decrypt.indexOf('switch database.sessionPickle(');
+    final sqlFailure = decrypt.indexOf(
+      'case .failure(let failure):',
+      localLookup,
+    );
+    final failureReturn = decrypt.indexOf(
+      'return .failure(failure)',
+      sqlFailure,
+    );
+    final developerGate = decrypt.indexOf(
+      'guard developerMode else',
+      localLookup,
+    );
+    expect(localLookup, greaterThanOrEqualTo(0));
+    expect(sqlFailure, greaterThan(localLookup));
+    expect(failureReturn, greaterThan(sqlFailure));
+    expect(failureReturn, lessThan(developerGate));
+  });
 }

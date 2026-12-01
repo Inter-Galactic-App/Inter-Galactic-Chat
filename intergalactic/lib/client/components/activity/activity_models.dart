@@ -1,10 +1,4 @@
-enum ActivityKind {
-  game,
-  music,
-  call,
-  screenShare,
-  custom,
-}
+enum ActivityKind { game, music, call, screenShare, custom }
 
 extension ActivityKindJson on ActivityKind {
   String get jsonName {
@@ -28,11 +22,7 @@ extension ActivityKindJson on ActivityKind {
   }
 }
 
-enum ActivityVisibility {
-  off,
-  selfOnly,
-  friendsOrSharedRooms,
-}
+enum ActivityVisibility { off, selfOnly, friendsOrSharedRooms }
 
 extension ActivityVisibilityJson on ActivityVisibility {
   String get jsonName {
@@ -91,12 +81,7 @@ extension ActivityControlKindJson on ActivityControlKind {
   }
 }
 
-enum ActivityControlState {
-  available,
-  disabled,
-  pending,
-  failed,
-}
+enum ActivityControlState { available, disabled, pending, failed }
 
 extension ActivityControlStateJson on ActivityControlState {
   String get jsonName {
@@ -184,6 +169,8 @@ class UserActivity {
     required this.kind,
     required this.title,
     this.provider,
+    this.matrixAccount,
+    this.isCurrent,
     this.subtitle,
     this.details,
     this.status,
@@ -199,6 +186,8 @@ class UserActivity {
   final String id;
   final ActivityKind kind;
   final String? provider;
+  final String? matrixAccount;
+  final bool Function()? isCurrent;
   final String title;
   final String? subtitle;
   final String? details;
@@ -217,6 +206,8 @@ class UserActivity {
     String? id,
     ActivityKind? kind,
     String? provider,
+    String? matrixAccount,
+    bool Function()? isCurrent,
     String? title,
     String? subtitle,
     String? details,
@@ -233,6 +224,8 @@ class UserActivity {
       id: id ?? this.id,
       kind: kind ?? this.kind,
       provider: provider ?? this.provider,
+      matrixAccount: matrixAccount ?? this.matrixAccount,
+      isCurrent: isCurrent ?? this.isCurrent,
       title: title ?? this.title,
       subtitle: subtitle ?? this.subtitle,
       details: details ?? this.details,

@@ -44,6 +44,9 @@ Future<DatabaseApi> getMatrixDatabaseImplementation(String clientName) async {
 }
 
 Future<DatabaseApi?> getLegacyMatrixDatabaseImplementation(
-    String clientName) async {
+  String clientName,
+) async {
   return null;
 }
+
+void revokeManagedDatabaseCommitAuthorityImplementation(DatabaseApi database) {}

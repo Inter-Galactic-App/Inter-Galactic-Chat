@@ -11,3 +11,9 @@ Future<DatabaseApi> getMatrixDatabase(String clientName) {
 Future<DatabaseApi?> getLegacyMatrixDatabase(String clientName) {
   return getLegacyMatrixDatabaseImplementation(clientName);
 }
+
+/// Synchronously fences the optional native managed writer at lifecycle entry.
+/// The platform implementation is inert for an unmanaged database.
+void revokeManagedDatabaseCommitAuthority(DatabaseApi database) {
+  revokeManagedDatabaseCommitAuthorityImplementation(database);
+}

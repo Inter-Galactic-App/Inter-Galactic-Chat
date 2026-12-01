@@ -3479,7 +3479,8 @@ class MessageInputState extends State<MessageInput> {
                       widget.sendGif != null &&
                       widget.showGifSearch &&
                       preferences.gifSearchEnabled.value &&
-                      GifApiKeyStore.hasSearchProvider,
+                      (widget.gifComponent is GifSearchPreparation ||
+                          GifApiKeyStore.hasSearchProvider),
                   gifComponent: widget.gifComponent,
                   onCreatePressed: canOpenRoomEmojiSettings
                       ? openRoomEmojiSettings

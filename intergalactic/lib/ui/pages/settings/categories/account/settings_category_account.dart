@@ -11,6 +11,8 @@ import 'security/security_tab.dart';
 class SettingsCategoryAccount implements SettingsCategory {
   static const accountProfileTabId = "account.profile";
   static const accountSecurityTabId = "account.security";
+  // Stable deep-link ID; the tab is registered under Discover.
+  static const optionalServicesTabId = "account.optional-services";
 
   String get labelSettingsTabAccountProfile => Intl.message("Account & Profile",
       name: "labelSettingsTabAccountProfile",

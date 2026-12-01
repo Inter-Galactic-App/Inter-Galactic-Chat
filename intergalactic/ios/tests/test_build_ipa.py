@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import shutil
 import stat
+import sys
 import uuid
 import zipfile
 from unittest.mock import patch
@@ -77,11 +78,28 @@ class IpaBuildTests(unittest.TestCase):
         self.assertIn("--no-pub", args)
         self.assertIn("--dart-define=BUILD_MODE=release", args)
         self.assertIn("--dart-define=PLATFORM=ios", args)
+        self.assertIn("--dart-define=ENABLE_IOS_NSE_KEY_REPAIR=false", args)
         for key, value in self.config["defines"].items():
             if value or key == "GIF_API_BASE_URL":
                 self.assertIn(f"--dart-define={key}={value}", args)
             else:
                 self.assertFalse(any(arg.startswith(f"--dart-define={key}=") for arg in args))
+
+    def test_nse_key_repair_opt_in_is_development_app_only(self):
+        args = build.build_command("development-app", Path("app"), COMMIT,
+                                   "0.8.2+1008", self.config, "flutter", "dart", "development",
+                                   enable_ios_nse_key_repair=True)
+        self.assertEqual(args.count("--dart-define=ENABLE_IOS_NSE_KEY_REPAIR=true"), 1)
+        self.assertNotIn("--dart-define=ENABLE_IOS_NSE_KEY_REPAIR=false", args)
+        with self.assertRaisesRegex(ValueError, "development-app only"):
+            build.build_command("ipa", Path("app"), COMMIT, "0.8.2+1008",
+                                self.config, "flutter", "dart", "development",
+                                enable_ios_nse_key_repair=True)
+        with patch.object(sys, "argv", ["build_ipa.py", "--commit", COMMIT,
+                                            "--config", str(CONFIG), "--output", "/tmp/unused",
+                                            "--enable-ios-nse-key-repair"]):
+            with self.assertRaisesRegex(ValueError, "development-app only"):
+                build.main()
 
     def test_empty_gif_config_explicitly_disables_managed_relay_in_both_paths(self):
         self.config["defines"]["GIF_API_BASE_URL"] = ""
@@ -100,11 +118,13 @@ class IpaBuildTests(unittest.TestCase):
     def test_ambient_secret_and_harness_flags_cannot_change_build(self):
         env = build.build_environment(Path("source"), COMMIT, "/sdk/flutter", self.config["defines"],
                                       {"KLIPY_API_KEY": "hidden", "ALLOW_DIRECT_KLIPY_API_KEY": "1",
+                                       "ENABLE_IOS_NSE_KEY_REPAIR": "true",
                                        "IOS_NOTIFICATION_DEBUG_HARNESS_SWIFT_FLAG": "-DDEBUG_HARNESS",
                                        "GIF_API_BASE_URL": "wrong", "DART_DEFINES": "wrong"})
         self.assertNotIn("KLIPY_API_KEY", env)
         self.assertNotIn("DART_DEFINES", env)
         self.assertNotIn("IOS_NOTIFICATION_DEBUG_HARNESS_SWIFT_FLAG", env)
+        self.assertNotIn("ENABLE_IOS_NSE_KEY_REPAIR", env)
         self.assertEqual(env["GIF_API_BASE_URL"], self.config["defines"]["GIF_API_BASE_URL"])
 
     def test_unrecorded_compiler_flags_fail(self):
@@ -135,6 +155,22 @@ class IpaBuildTests(unittest.TestCase):
                         {"FLUTTER_FRAMEWORK_REVISION": "b" * 40}):
             with self.assertRaises(ValueError):
                 build.verify_defines(self.xcconfig(changes), self.config, COMMIT, "0.8.2+1008")
+
+    def test_nse_repair_define_must_match_development_plan(self):
+        enabled = self.xcconfig({"ENABLE_IOS_NSE_KEY_REPAIR": "true"})
+        actual = build.verify_defines(enabled, self.config, COMMIT, "0.8.2+1008",
+                                      kind="development-app", enable_ios_nse_key_repair=True)
+        self.assertEqual(actual["ENABLE_IOS_NSE_KEY_REPAIR"], "true")
+        for value in ("false", "", "TRUE"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                build.verify_defines(self.xcconfig({"ENABLE_IOS_NSE_KEY_REPAIR": value}),
+                                     self.config, COMMIT, "0.8.2+1008",
+                                     kind="development-app", enable_ios_nse_key_repair=True)
+        with self.assertRaises(ValueError):
+            build.verify_defines(self.xcconfig(), self.config, COMMIT, "0.8.2+1008",
+                                 kind="development-app", enable_ios_nse_key_repair=True)
+        with self.assertRaises(ValueError):
+            build.verify_defines(enabled, self.config, COMMIT, "0.8.2+1008")
 
     def test_duplicate_or_unknown_generated_define_fails(self):
         for extra in ("PLATFORM=ios", "KLIPY_API_KEY=hidden"):

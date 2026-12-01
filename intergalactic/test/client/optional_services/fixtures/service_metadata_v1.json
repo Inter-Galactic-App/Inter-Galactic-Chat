@@ -1,0 +1,29 @@
+{
+  "authority": {
+    "version": 1,
+    "server_name": "example.test",
+    "manifest_url": "https://example.test/.well-known/intergalactic/services/v1",
+    "allowed_origins": ["https://services.example.test"]
+  },
+  "manifest": {
+    "schema": "space.ourgalaxy.intergalactic.services",
+    "version": 1,
+    "server_name": "example.test",
+    "revision": "operator-config-7",
+    "cache_ttl_seconds": 300,
+    "capabilities": {
+      "gif": {
+        "enabled": true,
+        "protocol": "ig.gif.v1",
+        "endpoint": "https://services.example.test/ig/v1/gif/search",
+        "auth": "none"
+      },
+      "url_preview": {
+        "enabled": true,
+        "protocol": "ig.url-preview.v1",
+        "endpoint": "https://services.example.test/ig/v1/url-preview",
+        "auth": "none"
+      }
+    }
+  }
+}

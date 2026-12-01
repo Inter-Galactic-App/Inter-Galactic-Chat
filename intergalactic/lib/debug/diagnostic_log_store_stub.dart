@@ -2,6 +2,7 @@ class DiagnosticLogStore {
   bool get isInitialized => false;
 
   String? get logDirectoryPath => null;
+  String get preRestartLog => '';
 
   Future<void> initialize({
     String? directoryPath,
@@ -9,6 +10,7 @@ class DiagnosticLogStore {
     int maxFiles = 10,
     int maxTotalBytes = 25 * 1024 * 1024,
     Duration retention = const Duration(days: 14),
+    DateTime? pendingCrashAt,
   }) async {}
 
   Future<void> append(String line, {bool flush = false}) async {}

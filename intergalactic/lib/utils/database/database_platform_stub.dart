@@ -37,8 +37,28 @@ Never _unsupported(String what) {
 Future<DatabaseConnection> platformConnectDatabase(String databaseName) async =>
     _unsupported('platformConnectDatabase');
 
+class ManagedCommitAuthority {
+  ManagedCommitAuthority() {
+    _unsupported('ManagedCommitAuthority');
+  }
+  bool get isBusy => _unsupported('ManagedCommitAuthority.isBusy');
+  bool get isRevoked => _unsupported('ManagedCommitAuthority.isRevoked');
+  void revoke() => _unsupported('ManagedCommitAuthority.revoke');
+  void arm() => _unsupported('ManagedCommitAuthority.arm');
+  void settle() => _unsupported('ManagedCommitAuthority.settle');
+  void renew() => _unsupported('ManagedCommitAuthority.renew');
+}
+
+Future<DatabaseConnection> platformConnectManagedDatabase(
+  String databaseName,
+  ManagedCommitAuthority authority,
+) async => _unsupported('platformConnectManagedDatabase');
+
 Future<bool> platformReleaseDatabase(String databaseName) async =>
     _unsupported('platformReleaseDatabase');
 
 ReestablishResult platformProbeDatabaseReadable(String databaseName) =>
     _unsupported('platformProbeDatabaseReadable');
+
+Future<void> platformProbeDatabaseOpenable(String databaseName) async =>
+    _unsupported('platformProbeDatabaseOpenable');

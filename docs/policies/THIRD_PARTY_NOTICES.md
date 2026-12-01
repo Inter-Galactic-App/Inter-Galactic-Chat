@@ -12,6 +12,13 @@ The page is populated through Flutter's `LicenseRegistry` and
 application package set. Native notices are registered separately because they
 are not discovered by the Flutter package mechanism.
 
+The unpublished iOS NSE development candidate selects locally modified
+`matrix` and `matrix_dart_sdk_drift_db` packages. Their AGPL-3.0 licence files
+and exact source modifications are tracked in the [candidate source
+record](../release/evidence/license-sources/matrix-nse-local/SOURCE.md). The
+Flutter package notice route is intended for these packages, but access in a
+signed iOS artifact has not yet been verified.
+
 | Platform | Registered native notice scope |
 | --- | --- |
 | Windows | `libmpv-2.dll` and its LGPL-2.1, LGPL-3.0, and GPL-3.0 documents; DeepFilterNet libDF Rust-crate notice for `df.dll`. |

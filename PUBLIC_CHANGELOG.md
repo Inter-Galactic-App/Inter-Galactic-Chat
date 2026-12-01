@@ -1,6 +1,21 @@
 # Public Changelog
 
-# Inter Galactic v0.8.2
+# Inter Galactic v0.8.2+1012
+
+Windows and Android maintenance notes. The iOS build is still pending
+verification.
+
+## Highlights
+
+### More Improvements
+
+- The GIF picker asks for search consent directly in the picker and resumes
+  your current search if you allow it. GIF playback consent stays separate.
+- Link previews retain images verified to come from the configured preview
+  service's own HTTPS origin. Direct provider fetching remains off by default.
+- Status badges and controls fit more reliably in compact call tiles.
+
+# Inter Galactic historical v0.8.2 cycle notes
 
 ## Highlights
 
@@ -54,7 +69,8 @@
 
 ## Previously Published
 
-Previous public release: Inter Galactic `v0.8.1+1004`.
+The preceding Windows maintenance release was Inter Galactic `v0.8.2+1011`.
+Earlier public releases include `v0.8.1+1004`.
 
 ---
 

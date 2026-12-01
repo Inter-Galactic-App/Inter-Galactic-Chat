@@ -1,0 +1,1 @@
+Synthetic public wire fixtures copied byte-for-byte from the Services W3 GIF configuration/relay contribution. No operator configuration or live credential is included. The W3 owner return records exact Services and app commits. These fixtures prove parser compatibility only, not deployment, provider permission or live availability.

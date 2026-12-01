@@ -1,5 +1,16 @@
 import 'dart:math';
 
+import 'package:intergalactic/client/components/gif/klipy_message.dart';
+import 'package:intergalactic/client/components/gif/giphy_message.dart';
+import 'package:intergalactic/ui/molecules/giphy_message_card.dart';
+import 'package:intergalactic/main.dart' show clientManager;
+import 'package:intergalactic/ui/pages/settings/categories/discover/settings_category_discover.dart';
+import 'package:intergalactic/ui/pages/settings/categories/account/settings_category_account.dart';
+import 'package:intergalactic/ui/pages/settings/settings_page.dart';
+import 'package:intergalactic/ui/pages/settings/settings_navigation.dart';
+import 'package:intergalactic/config/gif_api_key_store.dart';
+import 'package:intergalactic/ui/molecules/klipy_message_card.dart';
+
 import 'package:intergalactic/client/attachment.dart';
 import 'package:intergalactic/client/matrix/components/threads/matrix_thread_timeline.dart';
 import 'package:intergalactic/client/matrix/components/message_forwarding/matrix_forwarded_message.dart';
@@ -22,6 +33,9 @@ import 'package:matrix/matrix.dart' as matrix;
 import 'package:html/parser.dart' as html_parser;
 import 'package:html_unescape/html_unescape.dart';
 
+const _unsupportedKlipyBody = 'Unsupported KLIPY message';
+const _unsupportedGiphyBody = 'Unsupported GIPHY message';
+
 class MatrixTimelineEventMessage extends MatrixTimelineEvent
     with MatrixTimelineEventRelated, MatrixTimelineEventReactions
     implements TimelineEventMessage {
@@ -31,6 +45,24 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
 
   matrix.Client get mx => client.getMatrixClient();
 
+  KlipyEnvelope klipyEnvelope({Timeline? timeline}) => KlipyEnvelope.read(
+    getDisplayEvent(timeline).content,
+    sensitiveValues: [if (GifApiKeyStore.apiKey case final key?) key],
+  );
+
+  bool get _invalidKlipy {
+    final envelope = klipyEnvelope();
+    return envelope.present && envelope.message == null;
+  }
+
+  GiphyEnvelope giphyEnvelope({Timeline? timeline}) =>
+      GiphyEnvelope.read(getDisplayEvent(timeline).content);
+  bool get _invalidGiphy {
+    final envelope = giphyEnvelope();
+    return envelope.present &&
+        (envelope.message == null || klipyEnvelope().present);
+  }
+
   @override
   late List<Attachment>? attachments;
 
@@ -38,10 +70,19 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
   bool get editable => true;
 
   @override
-  String? get body => event.plaintextBody;
+  String? get body => _invalidGiphy
+      ? _unsupportedGiphyBody
+      : _invalidKlipy
+      ? _unsupportedKlipyBody
+      : event.plaintextBody;
 
-  String get formattedBody =>
-      event.formattedText != "" ? event.formattedText : event.plaintextBody;
+  String get formattedBody => _invalidGiphy
+      ? _unsupportedGiphyBody
+      : _invalidKlipy
+      ? _unsupportedKlipyBody
+      : event.formattedText != ""
+      ? event.formattedText
+      : event.plaintextBody;
 
   @override
   String? get bodyFormat =>
@@ -49,7 +90,11 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
       "chat.commet.custom.matrix_plain";
 
   @override
-  String get plainTextBody => event.plaintextBody;
+  String get plainTextBody => _invalidGiphy
+      ? _unsupportedGiphyBody
+      : _invalidKlipy
+      ? _unsupportedKlipyBody
+      : event.plaintextBody;
 
   String _getPlaintextBody({Timeline? timeline}) {
     var e = getDisplayEvent(timeline);
@@ -93,6 +138,15 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
 
   @override
   String getPlaintextBody(Timeline timeline) {
+    final giphy = giphyEnvelope(timeline: timeline);
+    if (giphy.present &&
+        (giphy.message == null || klipyEnvelope(timeline: timeline).present)) {
+      return _unsupportedGiphyBody;
+    }
+    final provider = klipyEnvelope(timeline: timeline);
+    if (provider.present && provider.message == null) {
+      return _unsupportedKlipyBody;
+    }
     var displayEvent = getDisplayEvent(timeline);
 
     return displayEvent.plaintextBody;
@@ -127,6 +181,86 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
 
   @override
   Widget? buildFormattedContent({Timeline? timeline}) {
+    final giphy = giphyEnvelope(timeline: timeline);
+    if (giphy.present) {
+      final message = giphy.message;
+      if (message == null || klipyEnvelope(timeline: timeline).present)
+        return const Text(_unsupportedGiphyBody);
+      final manager = clientManager;
+      final runtime = manager?.gifRuntime(client);
+      return StreamBuilder<void>(
+        stream: runtime?.changes,
+        builder: (context, _) => GiphyMessageCard(
+          key: ValueKey((client, event.room.id, event.eventId, 'giphy')),
+          message: message,
+          binding: (runtime, runtime?.generation),
+          changes: runtime?.listenable,
+          autoLoad: runtime?.canAutoplayGiphy ?? false,
+          isCurrent: () => manager == null || (runtime?.isCurrent ?? false),
+          resolve: (selected, {required manualConsent}) async =>
+              (await runtime?.resolveGiphy(
+                selected,
+                manualConsent: manualConsent,
+              ))?.giphyResult,
+          fetch:
+              runtime?.fetchGiphyMedia ??
+              (_) async => throw StateError('GIPHY configuration required'),
+          scopedFetch: runtime == null
+              ? null
+              : (uri, current) =>
+                    runtime.fetchGiphyMedia(uri, isCurrent: current),
+          clientId: client.identifier,
+          onSetup: manager == null
+              ? null
+              : () {
+                  if (runtime?.isCurrent == false) return;
+                  SettingsNavigation.show<void>(
+                    context,
+                    SettingsPage(
+                      settings: [SettingsCategoryDiscover()],
+                      initialTabId:
+                          SettingsCategoryAccount.optionalServicesTabId,
+                      accountClientManager: manager,
+                      initialSelectedAccount: client,
+                    ),
+                  );
+                },
+        ),
+      );
+    }
+    final provider = klipyEnvelope(timeline: timeline);
+    if (provider.present) {
+      final manager = clientManager;
+      final runtime = manager?.gifRuntime(client);
+      if (manager == null) {
+        return KlipyMessageCard(
+          key: ValueKey((client, event.room.id, event.eventId)),
+          message: provider.message,
+          timeline: true,
+          clientId: client.identifier,
+        );
+      }
+      return StreamBuilder<void>(
+        stream: runtime?.changes,
+        builder: (_, __) => KlipyMessageCard(
+          key: ValueKey((client, event.room.id, event.eventId)),
+          message: provider.message,
+          timeline: true,
+          clientId: client.identifier,
+          changes: runtime?.listenable,
+          isCurrent: () => runtime?.isCurrent ?? false,
+          allowManualLoad: runtime != null,
+          isAutoplayAllowed: () => runtime?.canAutoplayKlipy ?? false,
+        ),
+      );
+    }
+    final displayEvent = getDisplayEvent(timeline);
+    // A spoiler attachment supplies its own reveal affordance. Its formatted
+    // body is only a fallback filename for clients without that affordance, so
+    // drawing it here reveals the filename beside the hidden media.
+    if (isSpoilerAttachmentEvent(displayEvent)) {
+      return null;
+    }
     final roomId = event.roomId;
     final room = roomId == null ? null : client.getRoom(roomId);
     final forwarded = MatrixForwardedPresentation.tryParse(this);
@@ -146,7 +280,6 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
       return null;
     }
 
-    var displayEvent = getDisplayEvent(timeline);
     bool isFormatted = displayEvent.content.tryGet<String>("format") != null;
     if (isFormatted) {
       final visible = visibleForwardedBody(
@@ -186,6 +319,9 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
   }
 
   List<Attachment>? _parseAnyAttachments() {
+    if (event.content.containsKey(KlipyMessage.namespace) ||
+        event.content.containsKey(GiphyMessage.namespace))
+      return null;
     String filename = event.content.containsKey("filename")
         ? event.content["filename"] as String
         : event.body;
@@ -316,6 +452,9 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
 
   @override
   List<Uri>? getLinks({Timeline? timeline}) {
+    if (klipyEnvelope(timeline: timeline).present ||
+        giphyEnvelope(timeline: timeline).present)
+      return null;
     var text = _getFormattedBody(timeline: timeline);
     var start = text.indexOf("<mx-reply>");
     var end = text.indexOf("</mx-reply>");
@@ -323,6 +462,11 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
     if (start != -1 && end != -1 && start < end) {
       text = text.replaceRange(start, end, "");
     }
+
+    // A preview fetch is itself disclosure: do not discover URLs inside Matrix
+    // spoiler markup, even if another visible link in the same message can
+    // still receive a preview.
+    text = _withoutSpoilerContent(text);
 
     // The formatted body is HTML, which entity-encodes `&` as `&amp;`.
     // TextUtils' URL regex does not match `;`, so a query string containing
@@ -340,6 +484,31 @@ class MatrixTimelineEventMessage extends MatrixTimelineEvent
     }
 
     return foundLinks;
+  }
+
+  static bool isSpoilerAttachmentEvent(matrix.Event event) {
+    const attachmentMessageTypes = <String>{
+      'm.file',
+      'm.image',
+      'm.video',
+      'm.audio',
+    };
+    return attachmentMessageTypes.contains(event.messageType) &&
+        (event.content['chat.intergalactic.spoiler'] == true ||
+            event.content['org.matrix.msc1767.spoiler'] == true ||
+            event.content['fi.mau.spoiler'] == true);
+  }
+
+  static String _withoutSpoilerContent(String text) {
+    final document = html_parser.parse(text);
+    final spoilerElements = document
+        .querySelectorAll('*')
+        .where((element) => element.attributes.containsKey('data-mx-spoiler'))
+        .toList(growable: false);
+    for (final spoiler in spoilerElements) {
+      spoiler.remove();
+    }
+    return document.outerHtml;
   }
 
   matrix.Event getDisplayEvent(Timeline? tl) {

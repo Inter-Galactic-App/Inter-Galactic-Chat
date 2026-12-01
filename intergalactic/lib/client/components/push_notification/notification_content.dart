@@ -335,6 +335,10 @@ class MessageNotificationContent extends NotificationContent {
 }
 
 class StoryNotificationContent extends NotificationContent {
+  /// Re-evaluated by the iOS host after asynchronous remote-alert lookup.
+  /// This is local policy, never serialized into the notification payload.
+  final bool Function()? canDisplay;
+  final DateTime? expiresAt;
   String roomId;
   String clientId;
   String roomName;
@@ -349,6 +353,8 @@ class StoryNotificationContent extends NotificationContent {
   String? senderImageId;
 
   StoryNotificationContent({
+    this.canDisplay,
+    this.expiresAt,
     required this.roomId,
     required this.clientId,
     required this.roomName,

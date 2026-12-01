@@ -1,0 +1,37 @@
+{
+  "files": {
+    "adapter/lib/database.dart": "69f2c94db409d543b64297b247893ed5247e107fb30a9a85a2197a1cebbf3124",
+    "adapter/lib/managed_inbound_writer_authority.dart": "2ec89d7284609bc85c899714b5b29d55e0a908597955ca76e8db6e22952418ab",
+    "adapter/lib/matrix_dart_sdk_drift_db.dart": "8eb4b5261a6d681ab3975f9f39a8d057b4bf948ab750e3ed74e905d7c11fb548",
+    "adapter/pubspec.yaml": "33b9df6ecd36262c70426bb4b2349bb05cb37298c1af32fd1246c59b855560b1",
+    "adapter/test/managed_inbound_writer_test.dart": "ae99779a5df034c4c317f6167e0048514ce82af4bcb3a77a169f67e30617e8d0",
+    "sdk/example/main.dart": "1226b95a69d02c668f7bd2cc36b8b2ebdf6501f6f53a51d3ae310ac99823d26f",
+    "sdk/lib/encryption/encryption.dart": "cab5f40dee68bec2cb1cee4bd9f68124f5450f78f0aa747bdff67524aa7faccd",
+    "sdk/lib/encryption/key_manager.dart": "99b8897979312c2c0901b15c594e2fc01180503af62cf555fd23417d6c677767",
+    "sdk/lib/encryption/utils/managed_inbound_session_persistence.dart": "51d43d422af4a599ff4824fe8c70d3bfabb23392613e60a34cfe8939bd7a1201",
+    "sdk/lib/src/client.dart": "878bfc9b9d52289e47e21a6abd308ec9d62cbb0dd95c4bb1ddebde2d4b72c5ba"
+  },
+  "packages": {
+    "adapter": {
+      "changed_paths": [
+        "lib/database.dart",
+        "lib/managed_inbound_writer_authority.dart",
+        "lib/matrix_dart_sdk_drift_db.dart",
+        "pubspec.yaml",
+        "test/managed_inbound_writer_test.dart"
+      ],
+      "upstream_git_object": "bb1abba161bd0e7438aa50e4ba8fb46408b69e67"
+    },
+    "sdk": {
+      "changed_paths": [
+        "example/main.dart",
+        "lib/encryption/encryption.dart",
+        "lib/encryption/key_manager.dart",
+        "lib/encryption/utils/managed_inbound_session_persistence.dart",
+        "lib/src/client.dart"
+      ],
+      "upstream_git_object": "58e0bd24c6a2d74d727dc92a24dc076144fae43b"
+    }
+  },
+  "product_patch_sha256": "f354fe006653d640b5fc55274425c4af218d2262b089d4eda74fbb0b05452fb1"
+}

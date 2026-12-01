@@ -3,11 +3,60 @@ import 'dart:typed_data';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intergalactic/client/bug_report/pending_crash_report.dart';
+import 'package:intergalactic/client/bug_report/pending_crash_report_store.dart';
 import 'package:intergalactic/client/components/voip/share_session/share_session.dart';
+import 'package:intergalactic/debug/log.dart';
 import 'package:intergalactic_windows_share/intergalactic_windows_share.dart';
 
 void main() {
   group('ShareSession', () {
+    test(
+      'guarded Windows capture records start and stop transitions',
+      () async {
+        const target = ShareTarget(
+          type: ShareTargetType.display,
+          sourceId: 'screen:0',
+          title: 'Private display title',
+        );
+        final binding = _FakeWindowsShareBinding(
+          startStatus: _nativeStatus(
+            WindowsSharedAudioState.active,
+            active: true,
+            reason: 'capturing',
+          ),
+        );
+        final session = ShareSession(
+          target: target,
+          videoSource: const _FakeScreenVideoSource(target),
+          sharedAudioSource: WindowsSharedAudioSource(
+            nativeBinding: binding,
+            target: target,
+            requested: true,
+            mode: SharedAudioMode.systemLoopback,
+          ),
+          crashReportStore: const _NoopCrashReportStore(),
+          isWindowsPlatform: true,
+        );
+        Log.log.clear();
+        addTearDown(Log.log.clear);
+
+        await session.startSharedAudio();
+        await session.stop();
+
+        final breadcrumbs = Log.log
+            .where((entry) => entry.source == 'windows-shared-audio-guard')
+            .map((entry) => entry.content)
+            .toList();
+        expect(breadcrumbs, hasLength(4));
+        expect(breadcrumbs[0], contains('phase=start_begin'));
+        expect(breadcrumbs[1], contains('state=active'));
+        expect(breadcrumbs[2], contains('phase=stop_begin'));
+        expect(breadcrumbs[3], contains('phase=stop_result'));
+        expect(breadcrumbs.join(), isNot(contains(target.title)));
+      },
+    );
+
     test('keeps mic source separate from shared audio source', () {
       final session = _buildSession(
         audioSource: _FakeSharedAudioSource(
@@ -403,6 +452,22 @@ void main() {
       expect(advisory.kind, SharedAudioAdvisoryKind.targetElevated);
     });
   });
+}
+
+class _NoopCrashReportStore extends PendingCrashReportStore {
+  const _NoopCrashReportStore();
+
+  @override
+  Future<void> record(
+    PendingCrashReport report, {
+    String? directoryPath,
+  }) async {}
+
+  @override
+  Future<void> clearPendingFromSource(
+    String source, {
+    String? directoryPath,
+  }) async {}
 }
 
 ShareSession _buildSession({required SharedAudioSource audioSource}) {

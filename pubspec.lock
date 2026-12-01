@@ -1303,20 +1303,16 @@ packages:
   matrix:
     dependency: "direct overridden"
     description:
-      path: "."
-      ref: "58e0bd24c6a2d74d727dc92a24dc076144fae43b"
-      resolved-ref: "58e0bd24c6a2d74d727dc92a24dc076144fae43b"
-      url: "https://github.com/commetchat/matrix-dart-sdk.git"
-    source: git
+      path: "intergalactic/packages/sdk"
+      relative: true
+    source: path
     version: "6.1.1"
   matrix_dart_sdk_drift_db:
     dependency: transitive
     description:
-      path: "."
-      ref: bb1abba161bd0e7438aa50e4ba8fb46408b69e67
-      resolved-ref: bb1abba161bd0e7438aa50e4ba8fb46408b69e67
-      url: "https://github.com/commetchat/matrix-dart-sdk-drift-db.git"
-    source: git
+      path: "intergalactic/packages/adapter"
+      relative: true
+    source: path
     version: "0.0.1"
   media_kit:
     dependency: transitive

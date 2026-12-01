@@ -191,6 +191,89 @@ void main() {
 
     expect(await holder.reestablish(), ReestablishResult.established);
   });
+
+  // Managed commit authority calls Apple's OSAtomic through libSystem. Linux
+  // CI still runs the unmanaged cases above; these controls run on macOS.
+  test(
+    'managed COMMIT is vetoed after synchronous revocation',
+    () async {
+      final holder = await ReleasableConnection.openManaged(
+        dbPath('managed-revocation.db'),
+      );
+      await holder.ensureOpen(_NoopUser());
+      await holder.runCustom('CREATE TABLE t (v TEXT)');
+      final attachment = holder.capture();
+      final transaction = holder.runWithAttachment(
+        attachment,
+        holder.beginTransaction,
+      );
+      await transaction.ensureOpen(_NoopUser());
+      holder.arm(attachment);
+      await transaction.runInsert('INSERT INTO t (v) VALUES (?)', ['old']);
+      holder.revoke();
+      try {
+        await expectLater(transaction.send(), throwsA(isA<Object>()));
+        // The COMMIT veto may already roll back SQLite's transaction. Drift
+        // still needs the rollback request to release its remote executor; in
+        // that case SQLite reports that no transaction remains.
+        try {
+          await transaction.rollback();
+        } catch (error) {
+          expect(error.toString(), contains('no transaction is active'));
+        }
+      } finally {
+        holder.settle(attachment);
+      }
+      expect(await holder.runSelect('SELECT v FROM t', const []), isEmpty);
+      expect(holder.isQuiescent, isTrue);
+      await holder.close();
+      expect(await DatabaseIsolate.release(holder.databaseName), isTrue);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  test(
+    'managed late callback cannot reach replacement attachment',
+    () async {
+      final holder = await ReleasableConnection.openManaged(
+        dbPath('managed-reopen.db'),
+      );
+      await holder.ensureOpen(_NoopUser());
+      await holder.runCustom('CREATE TABLE t (v TEXT)');
+      final attachment = holder.capture();
+      final completed = holder.runWithAttachment(
+        attachment,
+        holder.beginTransaction,
+      );
+      await completed.ensureOpen(_NoopUser());
+      holder.arm(attachment);
+      await completed.runInsert('INSERT INTO t (v) VALUES (?)', ['first']);
+      try {
+        await completed.send();
+      } finally {
+        holder.settle(attachment);
+      }
+      expect(await holder.release(), isTrue);
+      expect(await holder.reestablish(), ReestablishResult.established);
+      expect(
+        () => completed.runInsert('INSERT INTO t (v) VALUES (?)', ['stale']),
+        throwsA(isA<StateError>()),
+      );
+      final fresh = holder.capture();
+      await holder.runWithAttachment(
+        fresh,
+        () => holder.runInsert('INSERT INTO t (v) VALUES (?)', ['fresh']),
+      );
+      final rows = await holder.runSelect(
+        'SELECT v FROM t ORDER BY v',
+        const [],
+      );
+      expect(rows.map((r) => r['v']).toList(), ['first', 'fresh']);
+      await holder.close();
+      expect(await DatabaseIsolate.release(holder.databaseName), isTrue);
+    },
+    skip: !Platform.isMacOS,
+  );
 }
 
 class _NoopUser extends QueryExecutorUser {

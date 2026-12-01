@@ -1,7 +1,26 @@
 # Bug Reporting Flow
 
 Status: implemented
-Last updated: 2026-07-23
+Last updated: 2026-11-28
+
+## Windows Restart Crash Reports
+
+When Windows starts with a pending crash marker, the diagnostic logger keeps
+up to 48 KiB of existing log tail in memory before startup logging and
+retention pruning. If a startup header is visible within the bounded tail,
+collection starts there. A header newer than the marker means the retained
+tail is unavailable for that report. The report uses the retained tail only
+with the matching pending marker, and the existing Include logs setting,
+redaction, preview and send confirmation still apply. Logs written after
+restart do not take up space in this attachment. Other reporting paths keep
+their existing log selection.
+
+The display-share audio guard is a capture lifetime breadcrumb. It stays
+armed while system-audio capture runs, and its timestamp is the start of
+guarded capture. Release builds persist capture start and stop breadcrumbs
+with the target type, route and result state. Windows report drafts select
+Screen sharing and streaming for this guard. The crash report collects
+device diagnostics and leaves live WebRTC sampling to ordinary call reports.
 
 ## Guided Diagnostic Interview (2026-07-23)
 

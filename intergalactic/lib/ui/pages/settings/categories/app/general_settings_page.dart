@@ -2,16 +2,23 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:intergalactic/client/client.dart';
+import 'package:intergalactic/client/components/gif/gif_account_runtime.dart';
 import 'package:intergalactic/client/components/user_presence/user_presence_component.dart';
+import 'package:intergalactic/client/matrix/matrix_client.dart';
 import 'package:intergalactic/config/gif_api_key_store.dart';
 import 'package:intergalactic/config/layout_config.dart';
 import 'package:intergalactic/config/platform_utils.dart';
+import 'package:intergalactic/config/preferences/preference.dart';
 import 'package:intergalactic/main.dart';
 import 'package:intergalactic/ui/navigation/adaptive_dialog.dart';
+import 'package:intergalactic/ui/pages/settings/categories/account/settings_category_account.dart';
 import 'package:intergalactic/ui/pages/settings/categories/account/preferences/preferences_dm_lock.dart';
 import 'package:intergalactic/ui/pages/settings/categories/app/boolean_toggle.dart';
 import 'package:intergalactic/ui/pages/settings/categories/app/setting_row.dart';
 import 'package:intergalactic/ui/pages/settings/settings_account_scope.dart';
+import 'package:intergalactic/ui/pages/settings/app_settings_page.dart';
+import 'package:intergalactic/ui/pages/settings/categories/help/settings_category_help.dart';
+import 'package:intergalactic/ui/pages/settings/settings_navigation.dart';
 import 'package:intergalactic/ui/pages/setup/menus/check_for_updates.dart';
 import 'package:intergalactic/utils/error_utils.dart';
 import 'package:intergalactic/utils/update_checker.dart';
@@ -19,7 +26,10 @@ import 'package:intl/intl.dart';
 import 'package:tiamat/tiamat.dart' as tiamat;
 
 class GeneralSettingsPage extends StatefulWidget {
-  const GeneralSettingsPage({super.key});
+  const GeneralSettingsPage({super.key, this.mobileForTesting});
+
+  @visibleForTesting
+  final bool? mobileForTesting;
 
   @override
   State<GeneralSettingsPage> createState() => GeneralSettingsPageState();
@@ -27,16 +37,18 @@ class GeneralSettingsPage extends StatefulWidget {
 
 enum _MediaPreviewMode { none, privateOnly, all }
 
-enum _GifDisableChoice { keepSetup, clearLocalSetup }
-
-enum _GifSetupChoice { relay, apiKey }
-
 String _toggleSemanticAction(bool value) => value ? 'Turn off' : 'Turn on';
 
 class GeneralSettingsPageState extends State<GeneralSettingsPage> {
   StreamSubscription<String?>? _gifKeySubscription;
   StreamSubscription<String?>? _gifRelaySubscription;
   StreamSubscription<bool>? _gifSearchEnabledSubscription;
+  StreamSubscription<bool>? _gifPlaybackSubscription;
+  StreamSubscription<void>? _gifRuntimeSubscription;
+  StreamSubscription<int>? _gifStoreSubscription;
+  GifAccountRuntime? _gifRuntime;
+  bool _gifChoicePending = false;
+  int _gifContextRevision = 0;
 
   Client? _selectedClient;
   bool _publicReadReceipts = true;
@@ -54,17 +66,32 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
     name: "labelMediaSettings",
   );
 
-  String get labelGifSearchToggle => Intl.message(
+  String get labelGifSearchToggleV2 => Intl.message(
     "GIF search",
     desc: "Label for the toggle for enabling and disabling GIF search",
-    name: "labelGifSearchToggle",
+    name: "labelGifSearchToggleV2",
   );
 
-  String get labelGifSearchApiKeyDescription => Intl.message(
-    "Search and send GIFs from the composer using the managed GIF relay when available, or a relay/API key you save locally. Search terms are sent to the selected relay or provider.",
+  String get labelGifSearchApiKeyDescriptionV2 => Intl.message(
+    "Live search and previews contact KLIPY directly after consent. Shared messages retain provider links, not Matrix copies. For more info see FAQ.",
     desc:
-        "Explains the managed relay and local override behavior for GIF search",
-    name: "labelGifSearchApiKeyDescription",
+        "Explains direct-provider GIF consent and inactive previous relay setup",
+    name: "labelGifSearchApiKeyDescriptionV2",
+  );
+
+  String get labelGifSearchApiKeyDescription =>
+      labelGifSearchApiKeyDescriptionV2;
+
+  String get labelGifPlaybackToggle => Intl.message(
+    "Enable GIF playback",
+    desc: "Label for independent direct-provider timeline GIF playback consent",
+    name: "labelGifPlaybackToggle",
+  );
+
+  String get labelGifPlaybackDescription => Intl.message(
+    "GIFs automatically play in timeline. This contacts KLIPY directly and may disclose your network address and viewing time. Room encryption does not hide this request.",
+    desc: "Privacy implications of direct-provider timeline GIF playback",
+    name: "labelGifPlaybackDescription",
   );
 
   String get labelUrlPreviewInEncryptedChatTitle => Intl.message(
@@ -81,32 +108,16 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
     name: "labelUrlPreviewInEncryptedChatDescription",
   );
 
-  String get labelDirectPreviewFallbackE2EETitle => Intl.message(
-    "Direct preview fallback in encrypted chats",
-    desc:
-        "Label for the toggle allowing a direct third-party fetch as a fallback for URL previews in encrypted chats",
-    name: "labelDirectPreviewFallbackE2EETitle",
+  String get labelAdditionalUrlPreviewPrivacy => Intl.message(
+    'Additional URL preview privacy',
+    desc: 'Link from General media settings to direct preview fallback choices',
+    name: 'labelAdditionalUrlPreviewPrivacy',
   );
 
-  String get labelDirectPreviewFallbackE2EEDescription => Intl.message(
-    "Off by default. The app first tries a configured preview service if available, then may try your homeserver. If the preview remains incomplete, this option may fetch from TikTok, Instagram, or Reddit. A card with enough text but no image may still fetch a provider site icon. The service, homeserver, and link site may each receive the URL; the provider or image host may see your device's IP address when fetching a thumbnail or icon.",
-    desc:
-        "Description explaining that encrypted-chat direct fallback may fetch metadata, a thumbnail, or a site icon, disclosing the URL or device IP to additional recipients",
-    name: "labelDirectPreviewFallbackE2EEDescription",
-  );
-
-  String get labelDirectPreviewFallbackUnencryptedTitle => Intl.message(
-    "Direct preview fallback in unencrypted chats",
-    desc:
-        "Label for the toggle allowing a direct third-party fetch as a fallback for URL previews in unencrypted chats",
-    name: "labelDirectPreviewFallbackUnencryptedTitle",
-  );
-
-  String get labelDirectPreviewFallbackUnencryptedDescription => Intl.message(
-    "Off by default. The app first tries a configured preview service if available, then may try your homeserver. If the preview remains incomplete, this option may fetch from TikTok, Instagram, or Reddit. A card with enough text but no image may still fetch a provider site icon. Your homeserver already sees unencrypted links; the service and link site may also receive the URL. The provider or image host may see your device's IP address when fetching a thumbnail or icon.",
-    desc:
-        "Description explaining that unencrypted-chat direct fallback may fetch metadata, a thumbnail, or a site icon, disclosing the URL or device IP to additional recipients",
-    name: "labelDirectPreviewFallbackUnencryptedDescription",
+  String get labelAdditionalUrlPreviewPrivacyDescription => Intl.message(
+    'Choose direct preview fallback under Optional Services when your homeserver supports link previews.',
+    desc: 'Explains where direct preview fallback choices are located',
+    name: 'labelAdditionalUrlPreviewPrivacyDescription',
   );
 
   String get labelMediaPreviewsTitle => Intl.message(
@@ -299,8 +310,26 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
     return _MediaPreviewMode.privateOnly;
   }
 
-  bool get _gifSearchEnabled =>
-      preferences.gifSearchEnabled.value && GifApiKeyStore.hasSearchProvider;
+  bool get _accountGifContext => _selectedClient is MatrixClient;
+
+  bool get _gifSearchEnabled => _accountGifContext
+      ? preferences.gifSearchEnabled.value
+      : preferences.gifSearchEnabled.value &&
+            GifApiKeyStore.directSearchConsent;
+
+  void _bindGifRuntime() {
+    final selected = _selectedClient;
+    final next = selected is MatrixClient
+        ? clientManager?.gifRuntime(selected)
+        : null;
+    if (identical(next, _gifRuntime)) return;
+    _gifContextRevision++;
+    unawaited(_gifRuntimeSubscription?.cancel());
+    _gifRuntime = next;
+    _gifRuntimeSubscription = next?.changes.listen((_) {
+      if (mounted && identical(next, _gifRuntime)) setState(() {});
+    });
+  }
 
   @override
   void initState() {
@@ -313,6 +342,7 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
       _selectedClient = initialClient;
       _syncPresenceState();
     }
+    _bindGifRuntime();
 
     _gifKeySubscription = GifApiKeyStore.onChanged.listen((_) {
       if (mounted) {
@@ -330,24 +360,32 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
             setState(() {});
           }
         });
+    _gifPlaybackSubscription = preferences.gifPlaybackEnabled.onChanged.listen((
+      _,
+    ) {
+      if (mounted) setState(() {});
+    });
+    _gifStoreSubscription = Preference.onStoreChanged.listen((_) {
+      if (!mounted) return;
+      _gifContextRevision++;
+      _bindGifRuntime();
+      setState(() {});
+    });
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final manager = clientManager;
-    if (manager == null) {
-      return;
-    }
-
-    final scopedClient = SettingsAccountScope.selectedClientOf(
-      context,
-      manager,
-    );
+    final scopedClient = manager == null
+        ? null
+        : SettingsAccountScope.selectedClientOf(context, manager);
     if (!identical(scopedClient, _selectedClient)) {
+      _gifContextRevision++;
       _selectedClient = scopedClient;
       _syncPresenceState();
     }
+    _bindGifRuntime();
   }
 
   @override
@@ -355,6 +393,9 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
     _gifKeySubscription?.cancel();
     _gifRelaySubscription?.cancel();
     _gifSearchEnabledSubscription?.cancel();
+    _gifPlaybackSubscription?.cancel();
+    unawaited(_gifRuntimeSubscription?.cancel());
+    unawaited(_gifStoreSubscription?.cancel());
     super.dispose();
   }
 
@@ -371,6 +412,8 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
           title: labelMediaSettings,
           children: [
             _buildGifSearchSetting(),
+            _buildGifPlaybackSetting(),
+            if (_accountGifContext) _buildGiphyPlaybackSetting(),
             BooleanPreferenceToggle(
               preference: preferences.urlPreviewInE2EEChat,
               title: labelUrlPreviewInEncryptedChatTitle,
@@ -378,16 +421,22 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
               onChanged: (value) =>
                   preferences.applyUrlPreviewE2EEConsentChoice(allow: value),
             ),
-            BooleanPreferenceToggle(
-              preference: preferences.allowDirectUrlPreviewFallbackInE2EEChat,
-              title: labelDirectPreviewFallbackE2EETitle,
-              description: labelDirectPreviewFallbackE2EEDescription,
-            ),
-            BooleanPreferenceToggle(
-              preference:
-                  preferences.allowDirectUrlPreviewFallbackInUnencryptedChat,
-              title: labelDirectPreviewFallbackUnencryptedTitle,
-              description: labelDirectPreviewFallbackUnencryptedDescription,
+            SettingsControlRow(
+              title: labelAdditionalUrlPreviewPrivacy,
+              description: labelAdditionalUrlPreviewPrivacyDescription,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => SettingsNavigation.show(
+                    context,
+                    const AppSettingsPage(
+                      initialTabId:
+                          SettingsCategoryAccount.optionalServicesTabId,
+                    ),
+                  ),
+                  child: Text(labelAdditionalUrlPreviewPrivacy),
+                ),
+              ),
             ),
             _buildMediaPreviewModePicker(),
             BooleanPreferenceToggle(
@@ -472,6 +521,12 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
               description:
                   "Automatically focus on the message input text field when opening a chat.",
             ),
+            if (widget.mobileForTesting ??
+                (PlatformUtils.isAndroid || PlatformUtils.isIOS))
+              BooleanPreferenceToggle(
+                preference: preferences.composerBracketTyping,
+                title: 'Auto-close brackets',
+              ),
             BooleanPreferenceToggle(
               preference: preferences.automaticallyOpenSpace,
               title: "Always open space",
@@ -512,51 +567,86 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
   }
 
   SettingsControlRow _buildGifSearchSetting() {
-    final hasApiKey = GifApiKeyStore.hasApiKey;
-    final hasSavedRelay = GifApiKeyStore.hasSavedRelayBaseUrl;
-    final hasProvider = GifApiKeyStore.hasSearchProvider;
-    final description =
-        "$labelGifSearchApiKeyDescription ${GifApiKeyStore.providerStatusLabel}.";
+    return _buildGifToggle(
+      title: _accountGifContext ? 'Show GIF search' : labelGifSearchToggleV2,
+      description: _accountGifContext
+          ? 'Shows GIF search in the picker. The selected provider and destination require consent before use.'
+          : "$labelGifSearchApiKeyDescriptionV2 ${GifApiKeyStore.providerStatusLabel}.",
+      value: _gifSearchEnabled,
+      onChanged: _handleGifSearchToggle,
+      enabled: !_accountGifContext || _gifRuntime?.isCurrent == true,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_accountGifContext)
+            TextButton(
+              onPressed: _gifChoicePending ? null : _checkAccountGifSearchSetup,
+              child: const Text('Check GIF search setup'),
+            ),
+          TextButton.icon(
+            icon: const Icon(Icons.privacy_tip_outlined),
+            label: const Text('FAQ: Privacy'),
+            onPressed: () => SettingsNavigation.show(
+              context,
+              const AppSettingsPage(
+                initialTabId: SettingsCategoryHelp.tabIdFaq,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
+  SettingsControlRow _buildGifPlaybackSetting() => _buildGifToggle(
+    title: labelGifPlaybackToggle,
+    description: labelGifPlaybackDescription,
+    value: _accountGifContext
+        ? _gifRuntime?.canAutoplayKlipy == true
+        : preferences.gifPlaybackEnabled.value,
+    onChanged: _handleGifPlaybackToggle,
+    enabled: !_accountGifContext || _gifRuntime?.isCurrent == true,
+  );
+
+  SettingsControlRow _buildGiphyPlaybackSetting() => _buildGifToggle(
+    title: 'Automatically play GIPHY GIFs',
+    description:
+        'Uses this account’s eligible GIPHY configuration to look up shared GIFs and load media. This includes a random provider identifier and visibility reports. Without configuration, a link and setup prompt remain. Playback is separate from GIF search.',
+    value: _gifRuntime?.canAutoplayGiphy == true,
+    onChanged: _handleGiphyPlaybackToggle,
+    enabled: _gifRuntime?.isCurrent == true,
+  );
+
+  SettingsControlRow _buildGifToggle({
+    required String title,
+    required String description,
+    required bool value,
+    required Future<void> Function(bool) onChanged,
+    Widget? child,
+    bool enabled = true,
+  }) {
+    final interactive = enabled && !_gifChoicePending;
     return SettingsControlRow(
-      title: labelGifSearchToggle,
+      title: title,
       description: description,
-      semanticValue: settingsToggleStateLabel(_gifSearchEnabled),
-      toggled: _gifSearchEnabled,
-      semanticOnTapHint: _toggleSemanticAction(_gifSearchEnabled),
-      onActivate: () => _handleGifSearchToggle(!_gifSearchEnabled),
+      semanticValue: settingsToggleStateLabel(value),
+      toggled: value,
+      enabled: interactive,
+      semanticOnTapHint: _toggleSemanticAction(value),
+      onActivate: interactive ? () => onChanged(!value) : null,
       trailing: Padding(
         padding: const EdgeInsets.fromLTRB(0, 0, 4, 0),
         child: SettingsSwitchStateLabel(
-          value: _gifSearchEnabled,
+          value: value,
           child: ExcludeFocus(
             child: tiamat.Switch(
-              state: _gifSearchEnabled,
-              onChanged: _handleGifSearchToggle,
+              state: value,
+              onChanged: interactive ? onChanged : null,
             ),
           ),
         ),
       ),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          tiamat.Button.secondary(
-            text: hasProvider ? "Change GIF setup" : "Set up GIF search",
-            onTap: () => _showGifSearchSetup(enableAfterSave: true),
-          ),
-          if (hasSavedRelay)
-            tiamat.Button.secondary(
-              text: "Clear saved relay",
-              onTap: _clearGifRelayUrl,
-            ),
-          if (hasApiKey)
-            tiamat.Button.secondary(
-              text: "Clear saved key",
-              onTap: _clearGifApiKey,
-            ),
-        ],
-      ),
+      child: child,
     );
   }
 
@@ -612,219 +702,269 @@ class GeneralSettingsPageState extends State<GeneralSettingsPage> {
     }
   }
 
-  Future<void> _handleGifSearchToggle(bool value) async {
-    if (value) {
-      if (!GifApiKeyStore.hasSearchProvider) {
-        await _showGifSearchSetup(enableAfterSave: true);
+  Future<void> _handleGifSearchToggle(bool value) => _accountGifContext
+      ? _applyAccountGifSearchAvailability(value)
+      : _applyGifChoice(value, playback: false);
+
+  Future<void> _handleGifPlaybackToggle(bool value) => _accountGifContext
+      ? _applyAccountGifPlaybackChoice(value, giphy: false)
+      : _applyGifChoice(value, playback: true);
+
+  Future<void> _handleGiphyPlaybackToggle(bool value) =>
+      _applyAccountGifPlaybackChoice(value, giphy: true);
+
+  Future<void> _checkAccountGifSearchSetup() async {
+    final runtime = _gifRuntime;
+    if (_gifChoicePending || runtime == null || !runtime.isCurrent) return;
+    final client = _selectedClient;
+    final incarnation = Preference.storeIncarnation;
+    final revision = _gifContextRevision;
+    bool current() =>
+        mounted &&
+        identical(client, _selectedClient) &&
+        identical(runtime, _gifRuntime) &&
+        runtime.isCurrent &&
+        revision == _gifContextRevision &&
+        incarnation == Preference.storeIncarnation;
+    setState(() => _gifChoicePending = true);
+    try {
+      final source = await runtime.prepare(forSearchConsent: true);
+      if (!current()) return;
+      final proposal = runtime.consentFor(source);
+      final allowed = runtime.hasSearchConsent(proposal);
+      final sourceLabel = switch (proposal.source) {
+        'homeserver-direct' => 'Homeserver',
+        'personal' => 'Personal configuration',
+        'relay' => 'Relay',
+        'app' => 'App configuration',
+        _ => 'Unknown source',
+      };
+      await AdaptiveDialog.show<void>(
+        Navigator.of(context).context,
+        title: 'GIF search setup',
+        builder: (_) => Text(
+          '${proposal.providerLabel} · $sourceLabel: '
+          '${allowed ? 'allowed' : 'consent required'} for this account. '
+          'GIF search is ${preferences.gifSearchEnabled.value ? 'on' : 'off'} on this device.',
+        ),
+      );
+    } catch (_) {
+      if (current()) {
+        await AdaptiveDialog.show<void>(
+          Navigator.of(context).context,
+          title: 'GIF search unavailable',
+          builder: (_) => const Text(
+            'Review this account’s GIF configuration in Optional Services and try again.',
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _gifChoicePending = false);
+    }
+  }
+
+  Future<void> _applyAccountGifSearchAvailability(bool value) async {
+    final runtime = _gifRuntime;
+    if (_gifChoicePending || runtime == null || !runtime.isCurrent) return;
+    final client = _selectedClient;
+    final incarnation = Preference.storeIncarnation;
+    final revision = _gifContextRevision;
+    bool current() =>
+        mounted &&
+        identical(client, _selectedClient) &&
+        identical(runtime, _gifRuntime) &&
+        runtime.isCurrent &&
+        revision == _gifContextRevision &&
+        incarnation == Preference.storeIncarnation;
+    setState(() => _gifChoicePending = true);
+    try {
+      if (!current()) return;
+      if (value) {
+        final source = await runtime.prepare(forSearchConsent: true);
+        if (!current()) return;
+        final proposal = runtime.consentFor(source);
+        if (!runtime.hasSearchConsent(proposal)) {
+          final generation = runtime.generation;
+          final agreed = await AdaptiveDialog.confirmation(
+            Navigator.of(context).context,
+            title: 'Allow ${proposal.providerLabel} GIF search?',
+            prompt:
+                'For this account, ${proposal.delivery} GIF requests use '
+                '${proposal.providerLabel} through ${proposal.operator}. '
+                'Trending, searches, previews and reports may disclose your '
+                'network address, search text and selections. Reporting uses '
+                'a random provider identifier. Room encryption does not hide '
+                'these requests. Recipient playback is a separate choice.',
+            confirmationText: 'Allow this source',
+            cancelText: 'Not now',
+          );
+          if (agreed != true || !current() || runtime.generation != generation)
+            return;
+          await proposal.grant();
+          if (!current() || !runtime.hasSearchConsent(proposal)) return;
+        }
+      }
+      await ErrorUtils.tryRun(context, () async {
+        if (current()) await preferences.gifSearchEnabled.set(value);
+      });
+    } catch (_) {
+      if (current()) {
+        await AdaptiveDialog.show<void>(
+          Navigator.of(context).context,
+          title: 'GIF search unavailable',
+          builder: (_) => const Text(
+            'Review this account’s GIF configuration in Optional Services and try again.',
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _gifChoicePending = false);
+    }
+  }
+
+  Future<void> _applyAccountGifPlaybackChoice(
+    bool value, {
+    required bool giphy,
+  }) async {
+    final runtime = _gifRuntime;
+    if (_gifChoicePending || runtime == null || !runtime.isCurrent) return;
+    final client = _selectedClient;
+    final incarnation = Preference.storeIncarnation;
+    final revision = _gifContextRevision;
+    bool current() =>
+        mounted &&
+        identical(client, _selectedClient) &&
+        identical(runtime, _gifRuntime) &&
+        runtime.isCurrent &&
+        revision == _gifContextRevision &&
+        incarnation == Preference.storeIncarnation;
+    setState(() => _gifChoicePending = true);
+    try {
+      if (!current()) return;
+      if (!value) {
+        // Revoke this account/provider only; the old Klipy master may still
+        // serve another account's independently granted playback consent.
+        if (giphy) {
+          await runtime.revokeGiphyPlaybackConsent();
+        } else {
+          await runtime.grantKlipyPlaybackConsent(enabled: false);
+        }
         return;
       }
-
-      await preferences.gifSearchEnabled.set(true);
-      if (mounted) {
-        setState(() {});
+      GifConsentProposal? proposal;
+      if (giphy) {
+        proposal = await runtime.playbackConsentProposal();
+        if (!current()) return;
+        if (proposal == null) {
+          await AdaptiveDialog.show<void>(
+            Navigator.of(context).context,
+            title: 'Configure GIPHY playback',
+            builder: (dialogContext) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Add an eligible GIPHY configuration for this account in Optional Services. Until then, shared GIPHY cards keep their link and setup prompt.',
+                ),
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Close'),
+                ),
+              ],
+            ),
+          );
+          return;
+        }
       }
-      return;
-    }
-
-    final disableChoice = await AdaptiveDialog.show<_GifDisableChoice>(
-      context,
-      title: "Disable GIF search?",
-      builder: (context) {
-        return SizedBox(
-          width: Layout.desktop ? 420 : null,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              tiamat.Text.label(
-                "You can disable GIF search and keep local relay/API setup for later, or clear local setup from this device.",
-              ),
-              const SizedBox(height: 12),
-              tiamat.Button(
-                text: "Disable and keep setup",
-                onTap: () =>
-                    Navigator.of(context).pop(_GifDisableChoice.keepSetup),
-              ),
-              const SizedBox(height: 8),
-              tiamat.Button.secondary(
-                text: "Disable and clear local setup",
-                onTap: () => Navigator.of(
-                  context,
-                ).pop(_GifDisableChoice.clearLocalSetup),
-              ),
-              const SizedBox(height: 8),
-              tiamat.Button.secondary(
-                text: "Cancel",
-                onTap: () => Navigator.of(context).pop(),
-              ),
-            ],
+      final generation = runtime.generation;
+      final prompt = proposal == null
+          ? labelGifPlaybackDescription
+          : 'For this account, ${proposal.source} configuration from ${proposal.operator} will contact GIPHY at api.giphy.com for GIF identifier lookups, its media servers for playback, and giphy-analytics.giphy.com for analytics. This creates a random provider identifier and reports visible GIFs and clicks. GIPHY may receive your network address and viewing time. Room encryption does not hide these requests. This does not enable GIF search.';
+      final agreed = await AdaptiveDialog.confirmation(
+        Navigator.of(context).context,
+        title: giphy
+            ? 'Automatically play GIPHY GIFs?'
+            : 'Enable GIF playback?',
+        prompt: prompt,
+        confirmationText: 'Enable playback',
+        cancelText: 'Not now',
+      );
+      if (agreed != true || !current() || runtime.generation != generation)
+        return;
+      if (giphy) {
+        await proposal!.grant();
+      } else {
+        await runtime.grantKlipyPlaybackConsent(enabled: true);
+        if (!current() || !runtime.hasKlipyPlaybackConsent) return;
+        if (!preferences.gifPlaybackEnabled.value) {
+          await preferences.gifPlaybackEnabled.set(true);
+        }
+      }
+    } catch (_) {
+      if (current()) {
+        await AdaptiveDialog.show<void>(
+          Navigator.of(context).context,
+          title: 'GIF playback unavailable',
+          builder: (_) => const Text(
+            'The playback choice could not be saved. Review this account’s configuration and try again.',
           ),
         );
-      },
-    );
-
-    if (disableChoice == null) {
-      return;
-    }
-
-    await preferences.gifSearchEnabled.set(false);
-    if (disableChoice == _GifDisableChoice.clearLocalSetup) {
-      await GifApiKeyStore.clearApiKey();
-      await GifApiKeyStore.clearRelayBaseUrl();
-    }
-
-    if (mounted) {
-      setState(() {});
-    }
-  }
-
-  Future<void> _showGifSearchSetup({required bool enableAfterSave}) async {
-    final choice = await AdaptiveDialog.show<_GifSetupChoice>(
-      context,
-      title: "Set up GIF search",
-      builder: (context) {
-        return SizedBox(
-          width: Layout.desktop ? 420 : null,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              tiamat.Text.label(
-                "This build can use the managed GIF relay when it is available. You can also save a different relay or your own KLIPY API key. Search terms are sent to the selected relay or provider.",
-              ),
-              const SizedBox(height: 12),
-              tiamat.Button(
-                text: "Use relay URL",
-                onTap: () => Navigator.of(context).pop(_GifSetupChoice.relay),
-              ),
-              const SizedBox(height: 8),
-              tiamat.Button.secondary(
-                text: "Use KLIPY API key",
-                onTap: () => Navigator.of(context).pop(_GifSetupChoice.apiKey),
-              ),
-              const SizedBox(height: 8),
-              tiamat.Button.secondary(
-                text: "Cancel",
-                onTap: () => Navigator.of(context).pop(),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-
-    switch (choice) {
-      case _GifSetupChoice.relay:
-        await _promptForGifRelayUrl(enableAfterSave: enableAfterSave);
-        break;
-      case _GifSetupChoice.apiKey:
-        await _promptForGifApiKey(enableAfterSave: enableAfterSave);
-        break;
-      case null:
-        break;
-    }
-  }
-
-  Future<void> _promptForGifRelayUrl({required bool enableAfterSave}) async {
-    final relayUrl = await AdaptiveDialog.textPrompt(
-      context,
-      title: "GIF relay URL",
-      submitText: enableAfterSave ? "Save and enable" : "Save relay",
-      hintText: "https://example.com/api/gif",
-    );
-    final normalizedRelayUrl = GifApiKeyStore.normalizeRelayBaseUrl(relayUrl);
-    if (normalizedRelayUrl == null) {
-      if (relayUrl != null && relayUrl.trim().isNotEmpty) {
-        await AdaptiveDialog.showError(
-          context,
-          const FormatException("Enter a valid http or https GIF relay URL."),
-          StackTrace.current,
-        );
       }
-      return;
-    }
-
-    await GifApiKeyStore.setRelayBaseUrl(normalizedRelayUrl);
-    if (enableAfterSave) {
-      await preferences.gifSearchEnabled.set(true);
-    }
-
-    if (mounted) {
-      setState(() {});
+    } finally {
+      if (mounted) setState(() => _gifChoicePending = false);
     }
   }
 
-  Future<void> _promptForGifApiKey({required bool enableAfterSave}) async {
-    final apiKey = await AdaptiveDialog.textPrompt(
-      context,
-      title: "KLIPY API key",
-      submitText: enableAfterSave ? "Save and enable" : "Save key",
-      hintText: "Paste your KLIPY API key",
-    );
-    final normalizedApiKey = apiKey?.trim();
-    if (normalizedApiKey == null || normalizedApiKey.isEmpty) {
-      return;
-    }
-
-    await GifApiKeyStore.setApiKey(normalizedApiKey);
-    if (enableAfterSave) {
-      await preferences.gifSearchEnabled.set(true);
-    }
-
-    if (mounted) {
-      setState(() {});
-    }
-  }
-
-  Future<void> _clearGifApiKey() async {
-    final confirmed = await AdaptiveDialog.confirmation(
-      context,
-      title: "Clear GIF API key?",
-      prompt:
-          "This removes the saved KLIPY API key from this device. GIF search stays available if a relay is configured.",
-      confirmationText: "Clear key",
-      cancelText: "Cancel",
-      dangerous: true,
-    );
-
-    if (confirmed != true) {
-      return;
-    }
-
-    await GifApiKeyStore.clearApiKey();
-    if (!GifApiKeyStore.hasSearchProvider) {
-      await preferences.gifSearchEnabled.set(false);
-    }
-
-    if (mounted) {
-      setState(() {});
+  Future<void> _applyGifChoice(bool value, {required bool playback}) async {
+    if (_gifChoicePending) return;
+    final client = _selectedClient;
+    final incarnation = Preference.storeIncarnation;
+    final contextRevision = _gifContextRevision;
+    bool stillCurrent() =>
+        mounted &&
+        identical(client, _selectedClient) &&
+        contextRevision == _gifContextRevision &&
+        incarnation == Preference.storeIncarnation;
+    setState(() => _gifChoicePending = true);
+    try {
+      await ErrorUtils.tryRun(context, () async {
+        if (value) {
+          final agreed = playback
+              ? await AdaptiveDialog.confirmation(
+                  Navigator.of(context).context,
+                  title: 'Enable GIF playback?',
+                  prompt: labelGifPlaybackDescription,
+                  confirmationText: 'Enable playback',
+                  cancelText: 'Not now',
+                )
+              : await _confirmGifSearchConsent();
+          if (agreed != true || !stillCurrent()) return;
+        }
+        if (!stillCurrent()) return;
+        if (playback) {
+          await preferences.gifPlaybackEnabled.set(value);
+        } else {
+          await GifApiKeyStore.setDirectSearchConsent(value);
+          if (stillCurrent()) await preferences.gifSearchEnabled.set(value);
+        }
+      });
+    } finally {
+      if (mounted) setState(() => _gifChoicePending = false);
     }
   }
 
-  Future<void> _clearGifRelayUrl() async {
-    final confirmed = await AdaptiveDialog.confirmation(
-      context,
-      title: "Clear saved GIF relay?",
-      prompt:
-          "This removes the saved GIF relay URL from this device. GIF search stays available if this build has a relay configured or you have a saved API key.",
-      confirmationText: "Clear relay",
-      cancelText: "Cancel",
-      dangerous: true,
-    );
-
-    if (confirmed != true) {
-      return;
-    }
-
-    await GifApiKeyStore.clearRelayBaseUrl();
-    if (!GifApiKeyStore.hasSearchProvider) {
-      await preferences.gifSearchEnabled.set(false);
-    }
-
-    if (mounted) {
-      setState(() {});
-    }
-  }
+  Future<bool?> _confirmGifSearchConsent() => AdaptiveDialog.confirmation(
+    Navigator.of(context).context,
+    title: 'Allow direct KLIPY search?',
+    prompt:
+        'Searches, previews and share reports will contact KLIPY directly. '
+        'KLIPY may receive your network address, search text and selection. '
+        'Room encryption does not hide these requests. Recipients choose separately '
+        'whether to load a shared GIF. Previous relay settings and keys remain '
+        'stored but inactive and are not reused.',
+    confirmationText: 'Save direct-search consent',
+    cancelText: 'Not now',
+  );
 
   Future<void> _setPublicReadReceipts(bool value) async {
     final presenceComponent = _presenceComponent;

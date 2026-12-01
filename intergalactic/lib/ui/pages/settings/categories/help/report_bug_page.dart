@@ -25,15 +25,21 @@ Future<void> showReportBugDialog(
   Map<String, Object?> additionalMetadata = const {},
   List<BugReportAttachmentSummary> additionalAttachments = const [],
   String? reportNotice,
+  BugReportLogLoader? logLoader,
+  bool collectLiveCallDiagnostics = true,
 }) async {
   BugReportFeatureDiagnosticsLoader? featureDiagnosticsLoader;
-  try {
-    final clientManager = Provider.of<ClientManager>(context, listen: false);
-    featureDiagnosticsLoader = CallStreamBugReportDiagnostics(
-      clientManager.callManager,
-    ).collect;
-  } on ProviderNotFoundException {
-    // Startup/fatal fallback contexts can open without the normal app provider.
+  if (collectLiveCallDiagnostics) {
+    try {
+      final clientManager = Provider.of<ClientManager>(context, listen: false);
+      featureDiagnosticsLoader = CallStreamBugReportDiagnostics(
+        clientManager.callManager,
+      ).collect;
+    } on ProviderNotFoundException {
+      // Startup/fatal fallback contexts can open without the normal app provider.
+    }
+  } else {
+    featureDiagnosticsLoader = (_) async => null;
   }
 
   await AdaptiveDialog.show<Object?>(
@@ -55,6 +61,7 @@ Future<void> showReportBugDialog(
         initialAdditionalMetadata: additionalMetadata,
         initialAdditionalAttachments: additionalAttachments,
         initialReportNotice: reportNotice,
+        logLoader: logLoader,
         featureDiagnosticsLoader: featureDiagnosticsLoader,
       );
 
@@ -98,6 +105,7 @@ class ReportBugPage extends StatefulWidget {
     this.initialAdditionalAttachments = const [],
     this.initialReportNotice,
     this.featureDiagnosticsLoader,
+    this.logLoader,
     super.key,
   });
 
@@ -115,6 +123,7 @@ class ReportBugPage extends StatefulWidget {
   final List<BugReportAttachmentSummary> initialAdditionalAttachments;
   final String? initialReportNotice;
   final BugReportFeatureDiagnosticsLoader? featureDiagnosticsLoader;
+  final BugReportLogLoader? logLoader;
 
   @override
   State<ReportBugPage> createState() => _ReportBugPageState();
@@ -164,6 +173,7 @@ class _ReportBugPageState extends State<ReportBugPage> {
     _service =
         widget.service ??
         BugReportService(
+          logLoader: widget.logLoader,
           featureDiagnosticsLoader: widget.featureDiagnosticsLoader,
         );
     _template = widget.initialTemplate;

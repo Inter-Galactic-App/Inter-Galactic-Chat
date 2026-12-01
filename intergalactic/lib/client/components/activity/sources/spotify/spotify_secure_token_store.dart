@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:crypto/crypto.dart';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:intergalactic/client/components/activity/sources/spotify/spotify_token_store.dart';
@@ -76,6 +77,46 @@ class SecureSpotifyTokenStore implements SpotifyTokenStore {
     }
   }
 
+  /// Explicit legacy association only. Malformed source data remains retained;
+  /// storage errors propagate, and syntax is not provider validation.
+  Future<SpotifyTokenSet?> readRetainedForImport() async {
+    final raw = await _storage.read(key: key);
+    if (raw == null || raw.isEmpty || raw.length > 65536) return null;
+    try {
+      final value = jsonDecode(raw);
+      if (value is! Map<String, dynamic>) return null;
+      bool token(Object? v) =>
+          v is String &&
+          v.isNotEmpty &&
+          v.length <= 16384 &&
+          !RegExp(r'[\x00-\x20\x7f]').hasMatch(v);
+      if (!token(value['access_token']) ||
+          (value['refresh_token'] != null && !token(value['refresh_token'])) ||
+          (value['expires_at'] != null &&
+              (value['expires_at'] is! String ||
+                  DateTime.tryParse(value['expires_at'] as String) == null)) ||
+          value['scopes'] is! List ||
+          (value['scopes'] as List).length > 128 ||
+          (value['scopes'] as List).any(
+            (s) =>
+                s is! String ||
+                s.length > 256 ||
+                RegExp(r'[\x00-\x20\x7f]').hasMatch(s),
+          ))
+        return null;
+      return SpotifyTokenSet(
+        accessToken: value['access_token'] as String,
+        refreshToken: value['refresh_token'] as String?,
+        expiresAt: value['expires_at'] == null
+            ? null
+            : DateTime.parse(value['expires_at'] as String),
+        scopes: (value['scopes'] as List).cast<String>(),
+      );
+    } on FormatException {
+      return null;
+    }
+  }
+
   @override
   Future<void> write(SpotifyTokenSet tokens) {
     return _storage.write(
@@ -112,5 +153,90 @@ class SecureSpotifyTokenStore implements SpotifyTokenStore {
     }
 
     return value.whereType<String>().toList(growable: false);
+  }
+}
+
+/// A fixed account/local-registration/OAuth-registration namespace. Old global
+/// credentials remain untouched and inactive. The same key serializes I/O across
+/// replacements. Unowned/revoked writes settle and are erased; retained runtime
+/// ownership may preserve a completed write without reviving its stale handle.
+class AccountSpotifyTokenStore implements SpotifyTokenStore {
+  AccountSpotifyTokenStore({
+    required String account,
+    required String registration,
+    required String clientId,
+    required String redirectUri,
+    String credentialEpoch = '',
+    required bool Function() isCurrent,
+    bool Function()? retainsCredentialOwnership,
+    SecureKeyValueStore storage = const FlutterSecureKeyValueStore(),
+  }) : _isCurrent = isCurrent,
+       _retainsCredentialOwnership = retainsCredentialOwnership,
+       _store = SecureSpotifyTokenStore(
+         storage: storage,
+         key:
+             'intergalactic.spotify.account.v2.${sha256.convert(utf8.encode(jsonEncode([account, registration, clientId, redirectUri, credentialEpoch])))}',
+       ) {
+    (_registrations[registration] ??= {}).add(this);
+  }
+  final bool Function() _isCurrent;
+  final bool Function()? _retainsCredentialOwnership;
+  final SecureSpotifyTokenStore _store;
+  bool _revoked = false;
+  static final _pending = <String, Future<void>>{};
+  static final _registrations = <String, Set<AccountSpotifyTokenStore>>{};
+  static Future<void>? revokeRegistration(String registration) {
+    final stores = _registrations.remove(registration);
+    return stores == null
+        ? null
+        : Future.wait(stores.map((store) => store.revoke()));
+  }
+
+  bool get isCurrent => !_revoked && _isCurrent();
+
+  Future<T> _serialize<T>(Future<T> Function() action) async {
+    final prior = _pending[_store.key];
+    late final Future<T> result;
+    result = (() async {
+      if (prior != null) await prior;
+      return await action();
+    })();
+    final settled = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace __) {},
+    );
+    _pending[_store.key] = settled;
+    try {
+      return await result;
+    } finally {
+      if (identical(_pending[_store.key], settled)) _pending.remove(_store.key);
+    }
+  }
+
+  @override
+  Future<SpotifyTokenSet?> read() => _serialize(() async {
+    if (!isCurrent) return null;
+    final tokens = await _store.read();
+    return isCurrent ? tokens : null;
+  });
+  @override
+  Future<void> write(SpotifyTokenSet tokens) => _serialize(() async {
+    if (!isCurrent) return;
+    await _store.write(tokens);
+    if (!isCurrent) {
+      // A focus/privacy transition or ordinary app close does not revoke an
+      // account-owned persisted credential. Explicit revoke always wins;
+      // staged imports do not opt into this retention predicate.
+      final retained = _retainsCredentialOwnership?.call() ?? false;
+      if (_revoked || !retained) await _store.clear();
+    }
+  });
+  @override
+  Future<void> clear() => _serialize(() async {
+    if (isCurrent) await _store.clear();
+  });
+  Future<void> revoke() {
+    _revoked = true;
+    return _serialize(_store.clear);
   }
 }

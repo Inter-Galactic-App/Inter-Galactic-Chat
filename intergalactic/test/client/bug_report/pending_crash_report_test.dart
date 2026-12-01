@@ -6,6 +6,17 @@ import 'package:intergalactic/client/bug_report/pending_crash_report_store.dart'
 import 'package:intergalactic/debug/log.dart';
 
 void main() {
+  test('Windows display-share audio guard reports an armed lifetime', () {
+    final report = PendingCrashReport.nativeCallActionGuard(
+      source: 'share-session-native-shared-audio-test',
+      actionKind: 'Windows display-share audio capture',
+    );
+    final restored = PendingCrashReport.tryParse(report.toJsonString())!;
+    expect(restored.shouldOfferCrashPrompt, isTrue);
+    expect(restored.isWindowsDisplayShareAudioGuard, isTrue);
+    expect(restored.summary, contains('guard remained armed'));
+  });
+
   test('fromError redacts sensitive crash details', () {
     final fixtureRoot = _windowsFixtureRoot;
     final report = PendingCrashReport.fromError(

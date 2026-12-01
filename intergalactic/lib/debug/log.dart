@@ -13,6 +13,7 @@ import 'package:intergalactic/debug/matrix_decrypt_log_summarizer.dart';
 import 'package:intergalactic/debug/resolver_native_probe.dart';
 import 'package:intergalactic/debug/resolver_retry_probe.dart';
 import 'package:intergalactic/debug/runtime_diagnostics_options.dart';
+import 'package:intergalactic/debug/transient_network_log_summarizer.dart';
 import 'package:intergalactic/main.dart';
 import 'package:intergalactic/utils/notifying_list.dart';
 import 'package:intergalactic/utils/text_utils.dart';
@@ -90,6 +91,7 @@ class Log {
   static final DiagnosticLogStore _store = DiagnosticLogStore();
   static const PendingCrashReportStore _crashReportStore =
       PendingCrashReportStore();
+  static (String, DateTime)? _preRestartCrashMarker;
 
   static String prefix = "";
   static RuntimeDiagnosticsOptions runtimeOptions =
@@ -109,6 +111,34 @@ class Log {
   static DateTime? _lastCallMemberPrintLogAt;
   static int _suppressedCallMemberPrintLogCount = 0;
   static final Map<String, DateTime> _lastResolverRetryProbeAt = {};
+  static final _networkCallbackSummarizer = TransientNetworkLogSummarizer(
+    emitSummary: (key, repeats) => add(
+      LogEntry(
+        LogType.warning,
+        'Transient async network callbacks summarized $key '
+        'repeats=$repeats window_seconds=60 observation=error_introduction',
+        category: LogCategory.app,
+        source: 'zone-network-summary',
+      ),
+    ),
+  );
+
+  @visibleForTesting
+  static void resetNetworkCallbackSummariesForTesting() =>
+      _networkCallbackSummarizer.reset();
+
+  static String _networkCallbackKind(Object error) {
+    final text = error.toString().toLowerCase();
+    if (text.contains('failed host lookup')) return 'host_lookup';
+    if (text.contains('connection closed before full header'))
+      return 'header_closed';
+    if (text.contains('connection reset')) return 'connection_reset';
+    if (text.contains('connection refused')) return 'connection_refused';
+    if (text.contains('connection timed out')) return 'connection_timeout';
+    if (text.contains('bad file descriptor')) return 'bad_file_descriptor';
+    if (text.contains('no route to host')) return 'no_route';
+    return 'other';
+  }
 
   static bool get _developerModeEnabled =>
       preferences.isInit && preferences.developerMode.value == true;
@@ -125,6 +155,21 @@ class Log {
 
   static String? get logDirectoryPath => _store.logDirectoryPath;
 
+  static Future<String> preRestartCrashText({
+    required PendingCrashReport report,
+    int maxFileBytes = 64 * 1024,
+  }) async {
+    final text = _preRestartCrashMarker == (report.source, report.occurredAt)
+        ? redactSensitiveInfo(_store.preRestartLog).trim()
+        : '';
+    if (text.isEmpty) {
+      return 'No retained pre-restart logs were available for this crash report.';
+    }
+    const heading = '--- Retained log tail before this restart ---\n';
+    return heading +
+        _tailByUtf8Bytes(text, maxFileBytes - utf8.encode(heading).length);
+  }
+
   static Future<void> initialize({
     RuntimeDiagnosticsOptions options = const RuntimeDiagnosticsOptions(),
   }) async {
@@ -134,7 +179,13 @@ class Log {
     }
 
     try {
-      await _store.initialize();
+      final pending = !kIsWeb && defaultTargetPlatform == TargetPlatform.windows
+          ? await _crashReportStore.readPending()
+          : null;
+      await _store.initialize(pendingCrashAt: pending?.occurredAt);
+      if (pending != null) {
+        _preRestartCrashMarker = (pending.source, pending.occurredAt);
+      }
     } catch (_) {
       // File logging is diagnostic-only and must never block app startup.
     }
@@ -448,14 +499,27 @@ class Log {
         final startupFields = startupNetworkDiagnosticFields(error, zone: zone);
         final callerClass = transientNetworkCallerClass(stackTrace);
         _scheduleResolverRetryProbe(error, stackTrace);
-        add(
-          LogEntry(
-            LogType.warning,
-            'Transient async network error: $message request_path=$requestPath'
-            '$startupFields caller_class=$callerClass',
-            category: _categoryForMessage(message),
-            source: 'zone-network-callback',
-          ),
+        late LogEntry sample;
+        _networkCallbackSummarizer.record(
+          'kind=${_networkCallbackKind(error)} '
+          'target=${resolverTargetClass(error)} '
+          'operation=${_matrixNetworkOperation(zone) ?? 'unknown'} '
+          'request_path=$requestPath '
+          'caller=$callerClass',
+          emitSample: () {
+            sample = LogEntry(
+              LogType.warning,
+              'Transient async network error: $message request_path=$requestPath'
+              '$startupFields caller_class=$callerClass',
+              category: _categoryForMessage(message),
+              source: 'zone-network-callback',
+            );
+            add(sample);
+            // Generic adjacent deduplication may reuse the previous entry.
+            // Count the actual retained sample, not a detached new object.
+            sample = log.last;
+          },
+          countRepeat: () => sample.count++,
         );
         return null;
       }
@@ -654,6 +718,7 @@ class Log {
   static Future<void> flush() => _store.flush();
 
   static Future<void> clear() async {
+    _networkCallbackSummarizer.reset();
     log.clear();
     await _store.clear();
   }

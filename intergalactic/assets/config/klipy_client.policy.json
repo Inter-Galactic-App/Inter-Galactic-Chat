@@ -1,0 +1,9 @@
+{
+  "schema": "intergalactic.klipyClientPolicy/1",
+  "policyId": "ig.klipy.windows-client.v1",
+  "classification": "distributable-client",
+  "platform": "windows",
+  "channels": ["debug"],
+  "approved": true,
+  "approvalRef": "klipy-windows-debug-2026-10-24"
+}

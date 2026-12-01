@@ -8,6 +8,7 @@ import 'package:intergalactic/client/matrix/components/command_component/matrix_
 import 'package:intergalactic/client/matrix/components/direct_messages/matrix_direct_messages_component.dart';
 import 'package:intergalactic/client/matrix/components/emoticon/matrix_emoticon_component.dart';
 import 'package:intergalactic/client/matrix/components/emoticon/matrix_emoticon_state_manager.dart';
+import 'package:intergalactic/main.dart' show clientManager;
 import 'package:intergalactic/client/matrix/components/emoticon/matrix_room_emoticon_component.dart';
 import 'package:intergalactic/client/matrix/components/emoticon/matrix_space_emoticon_component.dart';
 import 'package:intergalactic/client/matrix/components/emoticon_recent/matrix_recent_emoticon_component.dart';
@@ -79,7 +80,11 @@ class ComponentRegistry {
   ) {
     return [
       MatrixRoomEmoticonComponent(client, room),
-      MatrixGifComponent(client, room),
+      MatrixGifComponent(
+        client,
+        room,
+        runtimeProvider: () => clientManager?.gifRuntime(client),
+      ),
       MatrixReadReceiptComponent(client, room),
       MatrixTypingIndicatorsComponent(client, room),
       MatrixPinnedMessagesComponent(client, room),

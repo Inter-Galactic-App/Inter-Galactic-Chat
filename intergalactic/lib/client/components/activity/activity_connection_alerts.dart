@@ -99,6 +99,7 @@ class ActivityConnectionAlerts {
         );
         break;
       case SpotifyConnectionState.connected:
+      case SpotifyConnectionState.authorizationSaved:
       case SpotifyConnectionState.disconnected:
       case SpotifyConnectionState.notConfigured:
         _clearSpotifyAlert();

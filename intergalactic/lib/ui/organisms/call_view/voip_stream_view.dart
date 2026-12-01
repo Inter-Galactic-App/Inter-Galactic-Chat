@@ -821,21 +821,45 @@ class _VoipStreamViewState extends State<VoipStreamView>
                       left: 12,
                       right: _showsStreamOptionsMenu ? 64 : 12,
                       bottom: 12,
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Flexible(child: buildNamePill(context)),
-                          if (_gameActivityPill != null) ...[
+                      child: IgnorePointer(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Flexible(child: buildNamePill(context)),
+                            if (_gameActivityPill != null) ...[
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: ExcludeSemantics(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.bottomLeft,
+                                    child: _gameActivityPill!,
+                                  ),
+                                ),
+                              ),
+                            ],
                             const SizedBox(width: 8),
-                            Flexible(child: _gameActivityPill!),
+                            Flexible(
+                              flex: 2,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.bottomRight,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    for (final (index, badge)
+                                        in buildStatusBadges(
+                                          context,
+                                        ).indexed) ...[
+                                      if (index > 0) const SizedBox(width: 6),
+                                      badge,
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
-                          const SizedBox(width: 8),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: buildStatusBadges(context),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                 ],
@@ -857,6 +881,11 @@ class _VoipStreamViewState extends State<VoipStreamView>
             onExit: (_) => _handleTileHoverExit(),
             child: tile,
           );
+        }
+
+        final activityPill = _gameActivityPill;
+        if (activityPill is GameActivityOverlayPill) {
+          tile = Semantics(label: 'Playing ${activityPill.title}', child: tile);
         }
 
         return tile;

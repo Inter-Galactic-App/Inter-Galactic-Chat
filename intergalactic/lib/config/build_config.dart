@@ -3,6 +3,29 @@
 import 'package:flutter/foundation.dart';
 
 class BuildConfig {
+  static const bool ENABLE_KLIPY_DISTRIBUTABLE_CLIENT = bool.fromEnvironment(
+    'ENABLE_KLIPY_DISTRIBUTABLE_CLIENT',
+    defaultValue: false,
+  );
+  static const String KLIPY_CLIENT_POLICY_ID = String.fromEnvironment(
+    'KLIPY_CLIENT_POLICY_ID',
+    defaultValue: '',
+  );
+  static const String KLIPY_CLIENT_CHANNEL = String.fromEnvironment(
+    'KLIPY_CLIENT_CHANNEL',
+    defaultValue: '',
+  );
+  static const bool ENABLE_KLIPY_PRIVATE_QA = bool.fromEnvironment(
+    'ENABLE_KLIPY_PRIVATE_QA',
+    defaultValue: false,
+  );
+
+  /// Development-only opt-in for the fenced NSE key writer. The database
+  /// factory also requires an authoritative App Group location.
+  static const bool ENABLE_IOS_NSE_KEY_REPAIR = bool.fromEnvironment(
+    'ENABLE_IOS_NSE_KEY_REPAIR',
+    defaultValue: false,
+  );
   static const String _buildMode = String.fromEnvironment(
     'BUILD_MODE',
     defaultValue: _Constants.release,

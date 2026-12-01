@@ -1,0 +1,14 @@
+{
+  "schema": "space.ourgalaxy.intergalactic.gif-client",
+  "version": 1,
+  "server_name": "example.org:8448",
+  "revision": "fixture-1",
+  "provider": "klipy",
+  "api_family": "klipy-compatible-v2",
+  "policy_revision": "klipy.direct.v1",
+  "credential_class": "public-client",
+  "client_key": "NOT_A_REAL_KEY_TEST_ONLY",
+  "platforms": ["windows"],
+  "channels": ["debug"],
+  "cache_ttl_seconds": 300
+}

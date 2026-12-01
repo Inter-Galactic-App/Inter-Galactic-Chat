@@ -4,6 +4,7 @@ import 'package:intergalactic/client/components/url_preview/url_preview_componen
 import 'package:intergalactic/client/matrix/components/url_preview/matrix_url_preview_component.dart';
 import 'package:intergalactic/client/matrix/matrix_client.dart';
 import 'package:intergalactic/client/matrix/matrix_mxc_image_provider.dart';
+import 'package:intergalactic/client/optional_services/optional_preview_protocol.dart';
 import 'package:intergalactic/config/app_globals.dart' as globals;
 import 'package:matrix/matrix.dart' as matrix;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -14,10 +15,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// IP, TLS fingerprint and default User-Agent to a third party, including for
 /// a preview rendered inside an end-to-end encrypted room.
 ///
-/// So the invariant pinned here is structural rather than per-host: no preview
-/// built from a server response may carry an image the client would fetch
-/// itself. Only an `mxc://` value renders, because that is served by the
-/// homeserver's own media/thumbnail endpoint.
+/// So the invariant pinned here is structural rather than per-host: arbitrary
+/// server metadata may not make the client fetch an image. `mxc://` renders via
+/// the homeserver. A separately tested Optional Services response may render an
+/// HTTPS image only after protocol validation proves it is on that service's
+/// selected origin.
 
 const _fbImage =
     'https://scontent.xx.fbcdn.net/v/t39/demo.jpg?_nc_cat=1&oh=s&oe=6700';
@@ -198,6 +200,97 @@ void main() {
       reason: 'facebook.com is outside the direct-fetch provider allowlist',
     );
   });
+
+  test(
+    'configured service keeps its validated same-origin image instead of a fallback',
+    () async {
+      final sdkClient = _FakeSdkClient();
+      final decoded = decodeOptionalPreview({
+        'version': 1,
+        'preview': {
+          'title': 'Resolved title',
+          'image_url': 'https://preview.example.test/media/thumbnail.jpg',
+          'image_width': 640,
+          'image_height': 360,
+        },
+      }, Uri.parse('https://preview.example.test/v1/preview'));
+      expect(decoded, isNotNull);
+
+      final subject = MatrixUrlPreviewComponent(
+        _FakeMatrixClient('client-a'),
+        intergalacticPreviewFetcher: (_) async => decoded,
+        responseFetcher: (_, __) async =>
+            fail('the configured service already answered'),
+        directFetcher: (_) async =>
+            fail('direct provider fallback must remain disabled'),
+        siteIconFetcher: (_) async =>
+            fail('a genuine service thumbnail must not use the fallback icon'),
+        uriNormalizer: (uri) async => uri,
+        matrixClientProvider: (_) => sdkClient,
+      );
+
+      final result = await subject.buildPreviewData(
+        sdkClient,
+        Uri.parse('https://example.test/post/1'),
+        roomIsE2EE: false,
+      );
+
+      expect(result?.title, 'Resolved title');
+      expect(result?.image, isA<NetworkImage>());
+      expect(
+        (result?.image as NetworkImage).url,
+        'https://preview.example.test/media/thumbnail.jpg',
+      );
+      expect(result?.imageUri, Uri.parse((result?.image as NetworkImage).url));
+      expect(result?.usesFallbackImage, isFalse);
+      expect(result?.imageWidth, 640);
+      expect(result?.imageHeight, 360);
+    },
+  );
+
+  test(
+    'configured service may return a validated image-only preview',
+    () async {
+      final sdkClient = _FakeSdkClient();
+      final decoded = decodeOptionalPreview({
+        'version': 1,
+        'preview': {
+          'image_url': 'https://preview.example.test/media/thumbnail.jpg',
+          'image_width': 640,
+          'image_height': 360,
+        },
+      }, Uri.parse('https://preview.example.test/v1/preview'));
+      expect(decoded, isNotNull);
+
+      final subject = MatrixUrlPreviewComponent(
+        _FakeMatrixClient('client-a'),
+        intergalacticPreviewFetcher: (_) async => decoded,
+        responseFetcher: (_, __) async =>
+            fail('the configured service already answered'),
+        directFetcher: (_) async =>
+            fail('direct provider fallback must remain disabled'),
+        siteIconFetcher: (_) async =>
+            fail('a genuine service thumbnail must not use the fallback icon'),
+        uriNormalizer: (uri) async => uri,
+        matrixClientProvider: (_) => sdkClient,
+      );
+
+      final result = await subject.buildPreviewData(
+        sdkClient,
+        Uri.parse('https://example.test/post/1'),
+        roomIsE2EE: false,
+      );
+
+      expect(result?.title, isNull);
+      expect(result?.description, isNull);
+      expect(result?.image, isA<NetworkImage>());
+      expect(
+        (result?.image as NetworkImage).url,
+        'https://preview.example.test/media/thumbnail.jpg',
+      );
+      expect(result?.usesFallbackImage, isFalse);
+    },
+  );
 
   test('no NetworkImage ever leaves the server response builder', () {
     // The mutation guard: if the dropped branch is ever restored to

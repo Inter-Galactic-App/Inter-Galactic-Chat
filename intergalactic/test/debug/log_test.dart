@@ -7,6 +7,8 @@ import 'package:intergalactic/debug/resolver_native_probe_result.dart';
 import 'package:intergalactic/debug/resolver_retry_probe_result.dart';
 
 void main() {
+  setUp(Log.resetNetworkCallbackSummariesForTesting);
+  tearDown(Log.resetNetworkCallbackSummariesForTesting);
   group('installed error introduction versus uncaught delivery', () {
     setUp(() => Log.log.clear());
     test(

@@ -4,6 +4,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:intergalactic/debug/log.dart';
 import 'package:intergalactic/utils/database/database_platform.dart';
+import 'package:matrix_dart_sdk_drift_db/managed_inbound_writer_authority.dart';
 
 // `dart:io` and the drift isolate server are reached through
 // `database_platform.dart` rather than imported here. This file is pulled into
@@ -20,6 +21,7 @@ export 'package:intergalactic/utils/database/database_platform_types.dart'
 /// [ReleasableConnection.openWithConnector]; see there for why the seam exists.
 typedef DatabaseConnector =
     Future<DatabaseConnection> Function(String databaseName);
+typedef DatabaseReleaser = Future<bool> Function(String databaseName);
 
 /// What the lifecycle trigger needs from a releasable database, and nothing
 /// more. [ReleasableConnection] is the one real implementation; the trigger's
@@ -50,14 +52,20 @@ abstract class ReleasableDatabase {
 /// swapped **eagerly** on resume rather than lazily on next use. Eager is the
 /// whole point: a lazy reconnect would have to handle "used while dead" at every
 /// call site inside the SDK, whereas an eager swap means no caller ever observes
-/// a dead connection. It also means the Matrix SDK is untouched, so there is no
-/// delta to carry on the pinned `upstream-v6.1.1` fork.
-class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
+/// a dead connection. The opt-in inbound-session writer in the local Matrix SDK
+/// uses this wrapper's managed attachment contract.
+class ReleasableConnection
+    implements
+        QueryExecutor,
+        ReleasableDatabase,
+        ManagedInboundWriterAuthority {
   ReleasableConnection._(
     this._databaseName,
     this._inner,
     this._dialect,
     this._connectDatabase,
+    this._managedAuthority,
+    this._releaseDatabase,
   );
 
   /// Every wrapper opened and not yet closed, in this isolate.
@@ -68,11 +76,50 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
   /// rather than the isolate. Per-isolate, like `DatabaseIsolate._connected`.
   static final Set<ReleasableConnection> _registry = {};
 
+  // A scoped managed write retains the physical executor selected at its
+  // original admission. Drift can issue a callback from a completed
+  // transaction after this wrapper has re-established on another executor.
+  // The ordinary transaction fallback remains available to unmanaged work.
+  static final Object _managedAttachmentZoneKey = Object();
+
   static List<ReleasableConnection> get live => List.unmodifiable(_registry);
 
   /// Opens [databaseName] and wraps it.
   static Future<ReleasableConnection> open(String databaseName) =>
       _open(databaseName, platformConnectDatabase);
+
+  /// Opens a native attachment with a synchronous SQLite COMMIT fence.
+  /// Only the opt-in account writer uses this path.
+  static Future<ReleasableConnection> openManaged(String databaseName) =>
+      _openManaged(databaseName, platformReleaseDatabase);
+
+  @visibleForTesting
+  static Future<ReleasableConnection> openManagedWithReleaser(
+    String databaseName,
+    DatabaseReleaser releaseDatabase,
+  ) => _openManaged(databaseName, releaseDatabase);
+
+  static Future<ReleasableConnection> _openManaged(
+    String databaseName,
+    DatabaseReleaser releaseDatabase,
+  ) async {
+    final authority = ManagedCommitAuthority();
+    final connection = await platformConnectManagedDatabase(
+      databaseName,
+      authority,
+    );
+    final wrapper = ReleasableConnection._(
+      databaseName,
+      connection.executor,
+      connection.executor.dialect,
+      platformConnectDatabase,
+      authority,
+      releaseDatabase,
+    );
+    wrapper._attachmentAuthorities[wrapper._attachment] = authority;
+    _registry.add(wrapper);
+    return wrapper;
+  }
 
   /// [open], with the platform connect supplied by the caller.
   ///
@@ -108,6 +155,8 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
       connection.executor,
       connection.executor.dialect,
       connect,
+      null,
+      platformReleaseDatabase,
     );
     _registry.add(wrapper);
     return wrapper;
@@ -118,6 +167,7 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
   /// The connect this wrapper re-establishes through. `platformConnectDatabase`
   /// outside tests; see [openWithConnector].
   final DatabaseConnector _connectDatabase;
+  final DatabaseReleaser _releaseDatabase;
 
   @override
   String get databaseName => _databaseName;
@@ -134,7 +184,90 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
   QueryExecutorUser? _user;
 
   QueryExecutor? _inner;
+  Object _attachment = Object();
+  ManagedCommitAuthority? _managedAuthority;
+  final Map<Object, ManagedCommitAuthority> _attachmentAuthorities = {};
+  Completer<void>? _managedSettlement;
   final SqlDialect _dialect;
+
+  bool get isManaged => _managedAuthority != null;
+
+  Object capture() => captureManagedAttachment();
+  bool owns(Object attachment) => ownsManagedAttachment(attachment);
+  T runWithAttachment<T>(Object attachment, T Function() body) =>
+      runWithManagedAttachment(attachment, body);
+
+  void arm(Object attachment) {
+    _assertManagedAttachment(attachment);
+    final authority = _attachmentAuthorities[attachment];
+    if (authority == null) throw StateError('Missing managed authority');
+    authority.arm();
+    _managedSettlement ??= Completer<void>();
+  }
+
+  void settle(Object attachment) {
+    final authority = _attachmentAuthorities[attachment];
+    if (authority == null) throw StateError('Missing managed authority');
+    authority.settle();
+    if (!_attachmentAuthorities.values.any((candidate) => candidate.isBusy)) {
+      final pending = _managedSettlement;
+      _managedSettlement = null;
+      if (pending != null && !pending.isCompleted) pending.complete();
+    }
+  }
+
+  void revoke() {
+    for (final authority in _attachmentAuthorities.values) {
+      authority.revoke();
+    }
+  }
+
+  void renew() {
+    if (_managedSettlement != null ||
+        _attachmentAuthorities.values.any((candidate) => candidate.isBusy)) {
+      throw StateError('Old managed transaction has not settled');
+    }
+    final authority = _managedAuthority;
+    if (authority == null || _inner == null || _closeRequested) {
+      throw StateError('Managed database attachment unavailable');
+    }
+    if (authority.isRevoked) authority.renew();
+  }
+
+  Future<void> waitForSettlement() =>
+      _managedSettlement?.future ?? Future<void>.value();
+
+  /// Capture the current physical attachment for one managed write.
+  Object captureManagedAttachment() {
+    _live;
+    if (_closeRequested || _closed) {
+      throw StateError('Managed database attachment is closing');
+    }
+    return _attachment;
+  }
+
+  /// Whether an admitted managed write still owns this physical attachment.
+  bool ownsManagedAttachment(Object attachment) =>
+      identical(attachment, _attachment) &&
+      _inner != null &&
+      !_closeRequested &&
+      !_closed;
+
+  /// Scope every executor call, including a detached callback's later call,
+  /// to the attachment captured before its first transaction began.
+  T runWithManagedAttachment<T>(Object attachment, T Function() body) {
+    _assertManagedAttachment(attachment);
+    return runZoned(body, zoneValues: {_managedAttachmentZoneKey: attachment});
+  }
+
+  Object? get _scopedManagedAttachment =>
+      Zone.current[_managedAttachmentZoneKey];
+
+  void _assertManagedAttachment(Object? attachment) {
+    if (attachment != null && !ownsManagedAttachment(attachment)) {
+      throw StateError('Stale managed database attachment');
+    }
+  }
 
   /// Whether the drift server behind [_databaseName] is known to be down.
   ///
@@ -172,7 +305,10 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
 
   /// True when no transaction, exclusive block or standalone statement is in
   /// flight. This is what "quiescent" has to mean for a release to be safe.
-  bool get isQuiescent => _openTransactions == 0 && _inFlightStatements == 0;
+  bool get isQuiescent =>
+      _openTransactions == 0 &&
+      _inFlightStatements == 0 &&
+      _managedSettlement == null;
 
   Future<T> _tracked<T>(Future<T> Function() run) async {
     _inFlightStatements++;
@@ -281,19 +417,25 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
         // the two come apart when `DatabaseIsolate.release` fails or when
         // [close] runs. Answering true here would let a caller record a
         // release while the server is still up.
+        if (_managedAuthority != null && !_serverShutDown) {
+          _serverShutDown = await _releaseDatabase(_databaseName);
+        }
         return _serverShutDown;
       }
 
+      _managedAuthority?.revoke();
       _inner = null;
-      _serverShutDown = await platformReleaseDatabase(_databaseName);
+      _attachment = Object();
+      _serverShutDown = await _releaseDatabase(_databaseName);
       return _serverShutDown;
     });
   }
 
-  /// Rebuilds the inner executor and reopens it BEFORE exposing it.
+  /// Rebuilds the inner executor after proving the database can be opened.
   ///
-  /// Order matters: connect, then `ensureOpen`, then assign. `_inner` is never a
-  /// half-open executor, and a fresh connection is always built rather than
+  /// A captured SDK user opens Drift before assignment. Before first SDK use,
+  /// a temporary native handle proves openability without migrations; the real
+  /// user still owns Drift's first open. A fresh connection is built rather than
   /// reopened — drift's `_closed` is a one-way latch and says so explicitly
   /// ("Can't re-open a database after closing it"), and violating that surfaces
   /// as a `StateError` at an arbitrary later query rather than here.
@@ -318,6 +460,17 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
     if (_inner != null) {
       return ReestablishResult.established;
     }
+    if (_managedAuthority != null && !_serverShutDown) {
+      // A prior release or replacement open lost its shutdown acknowledgement.
+      // Keep sync stopped until the original physical owner has settled.
+      try {
+        _serverShutDown = await _releaseDatabase(_databaseName);
+      } catch (error, stackTrace) {
+        Log.onError(error, stackTrace);
+        return ReestablishResult.failed;
+      }
+      if (!_serverShutDown) return ReestablishResult.failed;
+    }
 
     // RE-1. Deferred-ness MUST be determined here, before crossing the
     // isolate boundary. The open happens inside the drift isolate and the
@@ -332,7 +485,19 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
     }
 
     try {
-      final connection = await _connectDatabase(_databaseName);
+      final user = _user;
+      if (user == null) {
+        // BUG-340: raw runSelect on a fresh Drift executor does not open it.
+        // Probe SQLite separately, before connecting the replacement server,
+        // so no dummy user can consume the SDK's first-open/migration hook.
+        await platformProbeDatabaseOpenable(_databaseName);
+      }
+      final nextAuthority = _managedAuthority == null
+          ? null
+          : ManagedCommitAuthority();
+      final connection = nextAuthority == null
+          ? await _connectDatabase(_databaseName)
+          : await platformConnectManagedDatabase(_databaseName, nextAuthority);
       // The server is up again from here on, whatever this method goes on to
       // answer - including the closed-mid-open path below, which hands the
       // executor back but does not shut the server down.
@@ -343,13 +508,8 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
       // release before the SDK's first ensureOpen assigned `_inner` and
       // claimed success having opened nothing - and the app layer gates
       // resumption on exactly this value.
-      final user = _user;
       if (user != null) {
         await connection.executor.ensureOpen(user);
-      } else {
-        // No captured user yet: prove openability without running migrations,
-        // which is what an arbitrary throwaway QueryExecutorUser would do.
-        await connection.executor.runSelect('PRAGMA user_version', const []);
       }
 
       if (_closed || _closeRequested) {
@@ -386,7 +546,7 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
         // it is not: THIS call brought the server up moments ago, on a wrapper
         // that is closing and is leaving `_registry`. Skipping this is what
         // stranded the server with nothing able to reach it.
-        _serverShutDown = await platformReleaseDatabase(_databaseName);
+        _serverShutDown = await _releaseDatabase(_databaseName);
 
         // `closed`, not `failed`, even when the handback threw. The outcome
         // describes the WRAPPER, and this one is closing: out of `_registry`,
@@ -397,6 +557,11 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
       }
 
       _inner = connection.executor;
+      _attachment = Object();
+      if (nextAuthority != null) {
+        _managedAuthority = nextAuthority;
+        _attachmentAuthorities[_attachment] = nextAuthority;
+      }
       return ReestablishResult.established;
     } catch (error, stackTrace) {
       Log.w("Database re-establish failed");
@@ -423,9 +588,12 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
   /// executor it opens cannot be swapped underneath it.
   @override
   Future<bool> ensureOpen(QueryExecutorUser user) {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     _user = user;
     return _tracked(() async {
       final inner = await _liveOrPending();
+      _assertManagedAttachment(attachment);
       return inner.ensureOpen(user);
     });
   }
@@ -435,71 +603,98 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
     String statement,
     List<Object?> args,
   ) {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     return _tracked(() async {
       final inner = await _liveOrPending();
+      _assertManagedAttachment(attachment);
       return inner.runSelect(statement, args);
     });
   }
 
   @override
   Future<int> runInsert(String statement, List<Object?> args) {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     return _tracked(() async {
       final inner = await _liveOrPending();
+      _assertManagedAttachment(attachment);
       return inner.runInsert(statement, args);
     });
   }
 
   @override
   Future<int> runUpdate(String statement, List<Object?> args) {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     return _tracked(() async {
       final inner = await _liveOrPending();
+      _assertManagedAttachment(attachment);
       return inner.runUpdate(statement, args);
     });
   }
 
   @override
   Future<int> runDelete(String statement, List<Object?> args) {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     return _tracked(() async {
       final inner = await _liveOrPending();
+      _assertManagedAttachment(attachment);
       return inner.runDelete(statement, args);
     });
   }
 
   @override
   Future<void> runCustom(String statement, [List<Object?>? args]) {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     return _tracked(() async {
       final inner = await _liveOrPending();
+      _assertManagedAttachment(attachment);
       return inner.runCustom(statement, args);
     });
   }
 
   @override
   Future<void> runBatched(BatchedStatements statements) {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     return _tracked(() async {
       final inner = await _liveOrPending();
+      _assertManagedAttachment(attachment);
       return inner.runBatched(statements);
     });
   }
 
   @override
   TransactionExecutor beginTransaction() {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     // Synchronous factory: it must return an object immediately, so a missing
     // inner can only be signalled by throwing. That is why `deferred` lives
     // beside this interface rather than inside it.
     final transaction = _live.beginTransaction();
     _openTransactions++;
-    return _CountedTransaction(transaction, this, _onTransactionDone);
+    return _CountedTransaction(
+      transaction,
+      this,
+      _onTransactionDone,
+      attachment,
+    );
   }
 
   @override
   QueryExecutor beginExclusive() {
+    final attachment = _scopedManagedAttachment;
+    _assertManagedAttachment(attachment);
     // RE-4. An exclusive block was invisible to the release guard, which is a
     // hole in the one thing this class exists to protect. Latent today - the
     // pinned SDK and schema package use no `exclusively(` - but counted anyway,
     // because the guard should not depend on a caller not using an API.
     final exclusive = _live.beginExclusive();
     _openTransactions++;
-    return _CountedExclusive(exclusive, this, _onTransactionDone);
+    return _CountedExclusive(exclusive, this, _onTransactionDone, attachment);
   }
 
   @override
@@ -516,6 +711,8 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
     // which is the 0xdead10cc exposure this class exists to prevent. Setting
     // the flag here, before the gate, is what makes that window observable.
     _closeRequested = true;
+    revoke();
+    _attachment = Object();
 
     // Through the gate like every other mutation of `_inner`. Unserialised,
     // close() could interleave with an in-flight re-establish: it would drop
@@ -524,6 +721,7 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
     // suspend holding the database open, which is the 0xdead10cc exposure this
     // class exists to prevent.
     return _serialised(() async {
+      if (_managedAuthority != null) await waitForSettlement();
       _closed = true;
       _pendingReestablish = null;
       _registry.remove(this);
@@ -590,11 +788,12 @@ class ReleasableConnection implements QueryExecutor, ReleasableDatabase {
 /// The count is what lets [ReleasableConnection.release] refuse rather than
 /// swap an executor out from under a live transaction.
 class _CountedTransaction implements TransactionExecutor {
-  _CountedTransaction(this._inner, this._root, this._onDone);
+  _CountedTransaction(this._inner, this._root, this._onDone, this._attachment);
 
   final TransactionExecutor _inner;
   final ReleasableConnection _root;
   final void Function() _onDone;
+  final Object? _attachment;
   bool _finished = false;
 
   /// True once [send] returned without error. Only then did the parent's
@@ -625,6 +824,7 @@ class _CountedTransaction implements TransactionExecutor {
   QueryExecutor? get _afterFinish => _finished ? _root : null;
 
   QueryExecutor _writeTargetAfterFinish(String what) {
+    _root._assertManagedAttachment(_attachment);
     if (_committed) {
       ReleasableConnection._noteStaleTransactionUse(what, ran: true);
       return _root;
@@ -644,6 +844,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   Future<bool> ensureOpen(QueryExecutorUser user) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       // Not logged: drift calls this before every statement, and the
@@ -658,6 +859,7 @@ class _CountedTransaction implements TransactionExecutor {
     String statement,
     List<Object?> args,
   ) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse('select', ran: true);
@@ -668,6 +870,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   Future<int> runInsert(String statement, List<Object?> args) {
+    _root._assertManagedAttachment(_attachment);
     if (_finished) {
       return Future.sync(
         () => _writeTargetAfterFinish('insert').runInsert(statement, args),
@@ -678,6 +881,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   Future<int> runUpdate(String statement, List<Object?> args) {
+    _root._assertManagedAttachment(_attachment);
     if (_finished) {
       return Future.sync(
         () => _writeTargetAfterFinish('update').runUpdate(statement, args),
@@ -688,6 +892,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   Future<int> runDelete(String statement, List<Object?> args) {
+    _root._assertManagedAttachment(_attachment);
     if (_finished) {
       return Future.sync(
         () => _writeTargetAfterFinish('delete').runDelete(statement, args),
@@ -698,6 +903,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   Future<void> runCustom(String statement, [List<Object?>? args]) {
+    _root._assertManagedAttachment(_attachment);
     if (_finished) {
       // A custom statement may write; treat it as one.
       return Future.sync(
@@ -711,6 +917,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   Future<void> runBatched(BatchedStatements statements) {
+    _root._assertManagedAttachment(_attachment);
     if (_finished) {
       return Future.sync(
         () => _writeTargetAfterFinish('batch').runBatched(statements),
@@ -721,6 +928,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   TransactionExecutor beginTransaction() {
+    _root._assertManagedAttachment(_attachment);
     if (_finished) {
       return _writeTargetAfterFinish('nested transaction').beginTransaction();
     }
@@ -729,6 +937,7 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   QueryExecutor beginExclusive() {
+    _root._assertManagedAttachment(_attachment);
     if (_finished) {
       return _writeTargetAfterFinish('nested exclusive block').beginExclusive();
     }
@@ -737,12 +946,11 @@ class _CountedTransaction implements TransactionExecutor {
 
   @override
   Future<void> send() async {
-    try {
-      await _inner.send();
-      _committed = true;
-    } finally {
-      _finish();
-    }
+    // A failed COMMIT leaves Drift's server transaction in its backlog until
+    // rollbackAfterException runs. Do not advertise quiescence in that gap.
+    await _inner.send();
+    _committed = true;
+    _finish();
   }
 
   @override
@@ -767,11 +975,12 @@ class _CountedTransaction implements TransactionExecutor {
 /// Wraps the executor returned by `beginExclusive()` so the exclusive block is
 /// visible to the release guard (RE-4).
 class _CountedExclusive implements QueryExecutor {
-  _CountedExclusive(this._inner, this._root, this._onDone);
+  _CountedExclusive(this._inner, this._root, this._onDone, this._attachment);
 
   final QueryExecutor _inner;
   final ReleasableConnection _root;
   final void Function() _onDone;
+  final Object? _attachment;
   bool _finished = false;
 
   void _finish() {
@@ -795,14 +1004,17 @@ class _CountedExclusive implements QueryExecutor {
   SqlDialect get dialect => _inner.dialect;
 
   @override
-  Future<bool> ensureOpen(QueryExecutorUser user) =>
-      (_afterFinish ?? _inner).ensureOpen(user);
+  Future<bool> ensureOpen(QueryExecutorUser user) {
+    _root._assertManagedAttachment(_attachment);
+    return (_afterFinish ?? _inner).ensureOpen(user);
+  }
 
   @override
   Future<List<Map<String, Object?>>> runSelect(
     String statement,
     List<Object?> args,
   ) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse('select', ran: true);
@@ -813,6 +1025,7 @@ class _CountedExclusive implements QueryExecutor {
 
   @override
   Future<int> runInsert(String statement, List<Object?> args) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse('insert', ran: true);
@@ -823,6 +1036,7 @@ class _CountedExclusive implements QueryExecutor {
 
   @override
   Future<int> runUpdate(String statement, List<Object?> args) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse('update', ran: true);
@@ -833,6 +1047,7 @@ class _CountedExclusive implements QueryExecutor {
 
   @override
   Future<int> runDelete(String statement, List<Object?> args) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse('delete', ran: true);
@@ -843,6 +1058,7 @@ class _CountedExclusive implements QueryExecutor {
 
   @override
   Future<void> runCustom(String statement, [List<Object?>? args]) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse(
@@ -856,6 +1072,7 @@ class _CountedExclusive implements QueryExecutor {
 
   @override
   Future<void> runBatched(BatchedStatements statements) {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse('batch', ran: true);
@@ -866,6 +1083,7 @@ class _CountedExclusive implements QueryExecutor {
 
   @override
   TransactionExecutor beginTransaction() {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse(
@@ -879,6 +1097,7 @@ class _CountedExclusive implements QueryExecutor {
 
   @override
   QueryExecutor beginExclusive() {
+    _root._assertManagedAttachment(_attachment);
     final root = _afterFinish;
     if (root != null) {
       ReleasableConnection._noteStaleTransactionUse(

@@ -12,20 +12,20 @@ void main() {
     await testPreferences.init();
   });
 
-  test('uses bundled managed GIF relay on fresh installs', () async {
-    expect(GifApiKeyStore.savedRelayBaseUrl, isNull);
-    expect(
-      GifApiKeyStore.bundledRelayBaseUrl,
-      'https://api.ourgalaxy.space/klipy',
-    );
-    expect(GifApiKeyStore.relayBaseUrl, 'https://api.ourgalaxy.space/klipy');
-    expect(GifApiKeyStore.hasBundledRelayBaseUrl, isTrue);
-    expect(GifApiKeyStore.hasSearchProvider, isTrue);
-    expect(
-      GifApiKeyStore.providerStatusLabel,
-      'Using relay configured for this build',
-    );
-  });
+  test(
+    'fresh installs contain no bundled relay and do not activate search',
+    () async {
+      expect(GifApiKeyStore.savedRelayBaseUrl, isNull);
+      expect(GifApiKeyStore.bundledRelayBaseUrl, isNull);
+      expect(GifApiKeyStore.relayBaseUrl, isNull);
+      expect(GifApiKeyStore.hasBundledRelayBaseUrl, isFalse);
+      expect(GifApiKeyStore.hasSearchProvider, isFalse);
+      expect(
+        GifApiKeyStore.providerStatusLabel,
+        'Direct GIF search is not set up',
+      );
+    },
+  );
 
   test('normalizes and stores a local GIF API key', () async {
     expect(GifApiKeyStore.hasApiKey, isFalse);
@@ -52,28 +52,28 @@ void main() {
   });
 
   test('normalizes and stores a local GIF relay URL', () async {
-    expect(GifApiKeyStore.hasSearchProvider, isTrue);
+    expect(GifApiKeyStore.hasSearchProvider, isFalse);
 
     await GifApiKeyStore.setRelayBaseUrl('  https://example.com/api/gif///  ');
 
     expect(GifApiKeyStore.savedRelayBaseUrl, 'https://example.com/api/gif');
-    expect(GifApiKeyStore.relayBaseUrl, 'https://example.com/api/gif');
-    expect(GifApiKeyStore.hasRelayBaseUrl, isTrue);
-    expect(GifApiKeyStore.hasSearchProvider, isTrue);
+    expect(GifApiKeyStore.relayBaseUrl, isNull);
+    expect(GifApiKeyStore.hasRelayBaseUrl, isFalse);
+    expect(GifApiKeyStore.hasSearchProvider, isFalse);
     expect(
       GifApiKeyStore.providerStatusLabel,
-      'Using saved relay https://example.com/api/gif',
+      'Previous GIF setup is retained but inactive',
     );
 
     await GifApiKeyStore.clearRelayBaseUrl();
 
     expect(GifApiKeyStore.savedRelayBaseUrl, isNull);
-    expect(GifApiKeyStore.relayBaseUrl, 'https://api.ourgalaxy.space/klipy');
-    expect(GifApiKeyStore.hasSearchProvider, isTrue);
+    expect(GifApiKeyStore.relayBaseUrl, isNull);
+    expect(GifApiKeyStore.hasSearchProvider, isFalse);
   });
 
   test(
-    'uses bundled managed GIF relay before preserved previous-build relay',
+    'retains previous-build relay without making it an effective route',
     () async {
       await testPreferences.gifSearchLastBuildRelayBaseUrl.set(
         '  https://previous.example/api/gif///  ',
@@ -84,20 +84,20 @@ void main() {
         GifApiKeyStore.preservedRelayBaseUrl,
         'https://previous.example/api/gif',
       );
-      expect(GifApiKeyStore.relayBaseUrl, 'https://api.ourgalaxy.space/klipy');
-      expect(GifApiKeyStore.hasBundledRelayBaseUrl, isTrue);
+      expect(GifApiKeyStore.relayBaseUrl, isNull);
+      expect(GifApiKeyStore.hasBundledRelayBaseUrl, isFalse);
       expect(GifApiKeyStore.hasPreservedRelayBaseUrl, isTrue);
-      expect(GifApiKeyStore.hasSearchProvider, isTrue);
+      expect(GifApiKeyStore.hasSearchProvider, isFalse);
       expect(
         GifApiKeyStore.providerStatusLabel,
-        'Using relay configured for this build',
+        'Previous GIF setup is retained but inactive',
       );
 
       await GifApiKeyStore.clearRelayBaseUrl();
 
       expect(GifApiKeyStore.preservedRelayBaseUrl, isNull);
-      expect(GifApiKeyStore.relayBaseUrl, 'https://api.ourgalaxy.space/klipy');
-      expect(GifApiKeyStore.hasSearchProvider, isTrue);
+      expect(GifApiKeyStore.relayBaseUrl, isNull);
+      expect(GifApiKeyStore.hasSearchProvider, isFalse);
     },
   );
 
@@ -108,4 +108,37 @@ void main() {
     );
     expect(GifApiKeyStore.normalizeRelayBaseUrl('not a url'), isNull);
   });
+
+  test(
+    'direct consent is new, persistent and never classifies a legacy key',
+    () async {
+      expect(GifApiKeyStore.directSearchConsent, isFalse);
+      await GifApiKeyStore.setApiKey('synthetic-retained-key');
+      expect(GifApiKeyStore.directSearchConsent, isFalse);
+      await GifApiKeyStore.setDirectSearchConsent(true);
+      expect(GifApiKeyStore.directSearchConsent, isTrue);
+      expect(
+        (await SharedPreferences.getInstance()).getBool(
+          'gif_search.klipy_direct_consent_v1',
+        ),
+        isTrue,
+      );
+      expect(GifApiKeyStore.apiKey, 'synthetic-retained-key');
+      expect(GifApiKeyStore.hasSearchProvider, isFalse);
+      await testPreferences.init();
+      expect(GifApiKeyStore.directSearchConsent, isTrue);
+      expect(GifApiKeyStore.hasSearchProvider, isFalse);
+      await GifApiKeyStore.setDirectSearchConsent(false);
+      expect(GifApiKeyStore.directSearchConsent, isFalse);
+      expect(
+        (await SharedPreferences.getInstance()).getBool(
+          'gif_search.klipy_direct_consent_v1',
+        ),
+        isFalse,
+      );
+      await testPreferences.init();
+      expect(GifApiKeyStore.directSearchConsent, isFalse);
+      expect(GifApiKeyStore.apiKey, 'synthetic-retained-key');
+    },
+  );
 }

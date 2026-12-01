@@ -16,14 +16,15 @@ class CustomURI {
     if (uri.host == "open_room") {
       if ([
         "room_id",
-        "client_id"
+        "client_id",
       ].any((element) => uri!.queryParameters.containsKey(element) == false)) {
         return null;
       }
 
       return OpenRoomURI(
-          roomId: uri.queryParameters["room_id"]!,
-          clientId: uri.queryParameters["client_id"]!);
+        roomId: uri.queryParameters["room_id"]!,
+        clientId: uri.queryParameters["client_id"]!,
+      );
     }
 
     if (uri.host == "open_story") {
@@ -31,7 +32,7 @@ class CustomURI {
         "room_id",
         "client_id",
         "story_sender_id",
-        "story_id"
+        "story_id",
       ].any((element) => uri!.queryParameters.containsKey(element) == false)) {
         return null;
       }
@@ -49,43 +50,46 @@ class CustomURI {
       if ([
         "room_id",
         "client_id",
-        "call_id"
+        "call_id",
       ].any((element) => uri!.queryParameters.containsKey(element) == false)) {
         return null;
       }
 
       return AcceptCallUri(
-          roomId: uri.queryParameters["room_id"]!,
-          callId: uri.queryParameters["call_id"]!,
-          clientId: uri.queryParameters["client_id"]!);
+        roomId: uri.queryParameters["room_id"]!,
+        callId: uri.queryParameters["call_id"]!,
+        clientId: uri.queryParameters["client_id"]!,
+      );
     }
 
     if (uri.host == "decline_call") {
       if ([
         "room_id",
         "client_id",
-        "call_id"
+        "call_id",
       ].any((element) => uri!.queryParameters.containsKey(element) == false)) {
         return null;
       }
 
       return DeclineCallUri(
-          roomId: uri.queryParameters["room_id"]!,
-          callId: uri.queryParameters["call_id"]!,
-          clientId: uri.queryParameters["client_id"]!);
+        roomId: uri.queryParameters["room_id"]!,
+        callId: uri.queryParameters["call_id"]!,
+        clientId: uri.queryParameters["client_id"]!,
+      );
     }
 
     if (uri.host == "send_message") {
       if ([
         "room_id",
-        "client_id"
+        "client_id",
       ].any((element) => uri!.queryParameters.containsKey(element) == false)) {
         return null;
       }
 
       return SendMessageUri(
-          roomId: uri.queryParameters["room_id"]!,
-          clientId: uri.queryParameters["client_id"]!);
+        roomId: uri.queryParameters["room_id"]!,
+        clientId: uri.queryParameters["client_id"]!,
+      );
     }
 
     return null;
@@ -131,15 +135,21 @@ class OpenStoryURI implements CustomURI {
 class OpenRoomURI implements CustomURI {
   final String roomId;
   final String clientId;
+  final String? eventId;
 
-  OpenRoomURI({required this.roomId, required this.clientId});
+  OpenRoomURI({required this.roomId, required this.clientId, this.eventId});
 
   @override
   String toString() {
     return Uri(
-        scheme: BuildConfig.appSchema,
-        host: "open_room",
-        queryParameters: {"room_id": roomId, "client_id": clientId}).toString();
+      scheme: BuildConfig.appSchema,
+      host: "open_room",
+      queryParameters: {
+        "room_id": roomId,
+        "client_id": clientId,
+        if (eventId != null) "event_id": eventId!,
+      },
+    ).toString();
   }
 }
 
@@ -148,19 +158,23 @@ class AcceptCallUri implements CustomURI {
   final String clientId;
   final String callId;
 
-  AcceptCallUri(
-      {required this.roomId, required this.clientId, required this.callId});
+  AcceptCallUri({
+    required this.roomId,
+    required this.clientId,
+    required this.callId,
+  });
 
   @override
   String toString() {
     return Uri(
-        scheme: BuildConfig.appSchema,
-        host: "accept_call",
-        queryParameters: {
-          "room_id": roomId,
-          "client_id": clientId,
-          "call_id": callId
-        }).toString();
+      scheme: BuildConfig.appSchema,
+      host: "accept_call",
+      queryParameters: {
+        "room_id": roomId,
+        "client_id": clientId,
+        "call_id": callId,
+      },
+    ).toString();
   }
 }
 
@@ -169,19 +183,23 @@ class DeclineCallUri implements CustomURI {
   final String clientId;
   final String callId;
 
-  DeclineCallUri(
-      {required this.roomId, required this.clientId, required this.callId});
+  DeclineCallUri({
+    required this.roomId,
+    required this.clientId,
+    required this.callId,
+  });
 
   @override
   String toString() {
     return Uri(
-        scheme: BuildConfig.appSchema,
-        host: "decline_call",
-        queryParameters: {
-          "room_id": roomId,
-          "client_id": clientId,
-          "call_id": callId
-        }).toString();
+      scheme: BuildConfig.appSchema,
+      host: "decline_call",
+      queryParameters: {
+        "room_id": roomId,
+        "client_id": clientId,
+        "call_id": callId,
+      },
+    ).toString();
   }
 }
 
@@ -194,9 +212,10 @@ class SendMessageUri implements CustomURI {
   @override
   String toString() {
     return Uri(
-        scheme: BuildConfig.appSchema,
-        host: "send_message",
-        queryParameters: {"room_id": roomId, "client_id": clientId}).toString();
+      scheme: BuildConfig.appSchema,
+      host: "send_message",
+      queryParameters: {"room_id": roomId, "client_id": clientId},
+    ).toString();
   }
 }
 
@@ -206,8 +225,9 @@ class SsoLoginUri implements CustomURI {
   @override
   String toString() {
     return Uri(
-        scheme: BuildConfig.appSchema,
-        host: "login",
-        queryParameters: {}).toString();
+      scheme: BuildConfig.appSchema,
+      host: "login",
+      queryParameters: {},
+    ).toString();
   }
 }

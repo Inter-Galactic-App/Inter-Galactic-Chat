@@ -15,7 +15,12 @@ class SteamActivitySource implements GameActivitySource {
     Duration pollInterval = const Duration(seconds: 60),
     Duration transientFailureGrace = const Duration(minutes: 3),
     DateTime Function()? clock,
-  }) : _summaryEndpoint = summaryEndpoint,
+    Object? Function()? contextKey,
+    String? Function()? accountId,
+  }) : _requiresAccountContext = contextKey != null,
+       _summaryEndpoint = summaryEndpoint,
+       _contextKey = contextKey ?? (() => null),
+       _accountId = accountId ?? (() => null),
        _steamId = steamId,
        _enabled = enabled,
        _apiClient = apiClient ?? SteamApiClient(),
@@ -23,6 +28,7 @@ class SteamActivitySource implements GameActivitySource {
        _transientFailureGrace = transientFailureGrace,
        _clock = clock ?? DateTime.now;
 
+  final bool _requiresAccountContext;
   final String Function() _summaryEndpoint;
   final String? Function() _steamId;
   final bool Function() _enabled;
@@ -42,6 +48,22 @@ class SteamActivitySource implements GameActivitySource {
   bool _running = false;
   bool _disposed = false;
   int _generation = 0;
+  final Object? Function() _contextKey;
+  final String? Function() _accountId;
+  Object? _generationContext;
+  Object? _activityContext;
+  Object get _contextSnapshot =>
+      (_contextKey(), _summaryEndpoint(), _steamId(), _enabled());
+
+  void _rebind() {
+    _generation++;
+    _generationContext = _contextSnapshot;
+    _activityContext = null;
+    _setActivity(null);
+    _lastPlayingActivityAt = null;
+    _setConnectionIssue(null);
+  }
+
   DateTime? _lastPlayingActivityAt;
   String? _lastTransientHoldLogKey;
 
@@ -53,13 +75,16 @@ class SteamActivitySource implements GameActivitySource {
 
   @override
   UserActivity? get currentActivity =>
-      _isActive && _enabled() ? _activity : null;
+      _isActive && _enabled() && _activityContext == _contextSnapshot
+      ? _activity
+      : null;
 
   @override
   Stream<UserActivity?> get onActivityChanged => _controller.stream;
 
   Stream<String?> get onConnectionIssueChanged => _connectionController.stream;
-  String? get connectionIssue => _connectionIssue;
+  String? get connectionIssue =>
+      _generationContext == _contextSnapshot ? _connectionIssue : null;
 
   @visibleForTesting
   bool get debugHasActiveTimer => _timer?.isActive ?? false;
@@ -70,7 +95,7 @@ class SteamActivitySource implements GameActivitySource {
       throw StateError('Cannot restart a disposed SteamActivitySource');
     }
 
-    _generation++;
+    _rebind();
     if (!_enabled()) {
       _running = false;
       _timer?.cancel();
@@ -118,12 +143,20 @@ class SteamActivitySource implements GameActivitySource {
   }
 
   Future<void> refresh() async {
+    if (_generationContext != _contextSnapshot) _rebind();
     final generation = _generation;
     if (!_isActive || !_enabled()) {
       _setActivity(null);
       return;
     }
 
+    // Account restoration is not a missing Steam connection. No provider
+    // request or reconnect notice is appropriate while binding is unavailable.
+    if (_requiresAccountContext && _contextKey() == null) {
+      _setConnectionIssue(null);
+      _setActivity(null);
+      return;
+    }
     final endpoint = Uri.tryParse(_summaryEndpoint().trim());
     final steamId = _steamId()?.trim() ?? '';
     if (endpoint == null ||
@@ -179,6 +212,7 @@ class SteamActivitySource implements GameActivitySource {
   }
 
   void notifySettingsChanged() {
+    _rebind();
     if (_disposed) {
       return;
     }
@@ -209,6 +243,13 @@ class SteamActivitySource implements GameActivitySource {
   }
 
   void _setActivity(UserActivity? activity) {
+    final generation = _generation;
+    final context = _contextSnapshot;
+    activity = activity?.copyWith(
+      matrixAccount: _accountId(),
+      isCurrent: () =>
+          _isCurrentGeneration(generation) && context == _contextSnapshot,
+    );
     if ((!_isActive && activity != null) || _controller.isClosed) {
       return;
     }
@@ -218,6 +259,7 @@ class SteamActivitySource implements GameActivitySource {
       return;
     }
 
+    _activityContext = activity == null ? null : _contextSnapshot;
     _activity = activity;
     _recordPlayingActivity(activity);
     _controller.add(currentActivity);
@@ -269,7 +311,11 @@ class SteamActivitySource implements GameActivitySource {
   bool get _isActive => _running && !_disposed;
 
   bool _isCurrentGeneration(int generation) {
-    return _isActive && generation == _generation && !_controller.isClosed;
+    return _isActive &&
+        generation == _generation &&
+        _generationContext == _contextSnapshot &&
+        _enabled() &&
+        !_controller.isClosed;
   }
 
   bool _sameActivity(UserActivity? activity) {

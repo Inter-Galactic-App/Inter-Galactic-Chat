@@ -5,7 +5,9 @@ highlights are maintained in `PUBLIC_CHANGELOG.md`.
 
 ## v0.8.2 (In Progress)
 
-Current manifest: `0.8.2+1011`. This section remains in progress until release.
+Current manifest: `0.8.2+1012`. This section tracks the broader cycle and is
+not the list of changes shipped in the maintenance build. See
+[`PUBLIC_CHANGELOG.md`](PUBLIC_CHANGELOG.md) for the maintenance highlights.
 
 ### Inbox, Rooms, And Messaging
 
@@ -29,7 +31,9 @@ Current manifest: `0.8.2+1011`. This section remains in progress until release.
   When enabled, the configured preview service and homeserver are tried first.
   Incomplete previews may fetch metadata or thumbnails from a provider; even a
   text-complete card may request its site icon if it has no image. Preview
-  images and provider icons also display more consistently.
+  images and provider icons also display more consistently. Images validated as
+  HTTPS on the configured preview service's own origin are retained instead of
+  being replaced by a fallback icon.
 - Desktop composer shortcuts for Tab completion, image paste, sending, Escape,
   and editing now respond to the matching key press. Holding or repeating a key
   no longer causes unrelated typing, repeated sends, or repeated pastes.
@@ -59,6 +63,11 @@ Current manifest: `0.8.2+1011`. This section remains in progress until release.
 
 ### Messaging And Calls
 
+- Windows crash reports can include a retained log tail from before restart.
+  Display-share audio reports identify the armed capture guard and start time
+  so the report can distinguish them from startup errors.
+- Compact call tiles keep participant status and activity indicators within
+  the tile when another stream is focused.
 - Forwarded replies no longer include the quoted author's Matrix ID in the
   visible fallback text.
 - Streams play a sound when sharing starts or stops, and stream headers show
@@ -85,6 +94,10 @@ Current manifest: `0.8.2+1011`. This section remains in progress until release.
   recovery and can be retried.
 
 ### Startup And Background Execution
+
+- Windows maintenance builds summarize repeated transient resolver and
+  connection callbacks so crash reports keep more diagnostic context while
+  retaining terminal errors.
 
 - Windows verbose startup DNS diagnostics now compare bounded IPv4 and IPv6
   outcomes without overlapping unfinished family probes. Diagnostic errors are
@@ -192,6 +205,9 @@ Released build: `0.8.1+1004`
   not possible.
 - Image and GIF attachment sending now uses a shared bounded preparation path
   across composers and preserves a usable fallback for unsupported inputs.
+- Existing GIF-search configurations now request any newly required
+  account/source consent inside the picker, so the buttons stay accessible
+  without opening a separate dialog. Search and playback consent remain separate.
 - Emoji and sticker packs now support account-scoped ordering with accessible
   move controls, stable ordering for newly discovered packs, and preservation
   of remotely added items.

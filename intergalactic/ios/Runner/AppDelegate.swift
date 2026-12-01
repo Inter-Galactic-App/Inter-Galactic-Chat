@@ -160,6 +160,7 @@ import UserNotifications
     deliverPendingNotificationResponse()
   }
 
+
   /// Short, non-reversible fingerprint of an APNs device token.
   ///
   /// The raw token is never logged: `log-guidance.md` forbids logging tokens,
@@ -470,47 +471,92 @@ import UserNotifications
     )
   }
 
-  /// The event ids of remote notifications still in Notification Center.
-  /// The Notification Service Extension renders a push into a notification
-  /// whose userInfo keeps the gateway's routing ids, so the app's own
-  /// notifier can tell which events the extension already showed and not
-  /// show them a second time. Local notifications carry no event id and are
-  /// not listed. Ids only: nothing from the content is returned.
-  private func handleDeliveredRemoteEventIds(result: @escaping FlutterResult) {
-    UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
-      var eventIds: [String] = []
+  /// The NSE sets this after constructing readable content, regardless of
+  /// whether rich actions are enabled for the alert.
+  private let extensionRenderedMarker = "chat.intergalactic.nse_rendered.v1"
+
+  /// Read-only exact-route decision. A timeout cannot later remove the only
+  /// generic fallback if the app's local show fails.
+  private func handlePrepareLocalMessageNotification(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard let arguments = call.arguments as? [String: Any],
+      let clientId = validNotificationRouteString(arguments["client_id"]),
+      let roomId = validNotificationRouteString(arguments["room_id"]),
+      let eventId = validNotificationRouteString(arguments["event_id"])
+    else {
+      result(false)
+      return
+    }
+    let queryOnly = arguments["query_only"] as? Bool == true
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { notifications in
+      var rendered = false
+      var genericSeen = false
       for notification in notifications {
-        let content = notification.request.content
-        // Remote (push-triggered) only: the app's own local notifications use
-        // the same rich category, so the category alone does not name the
-        // producer - the trigger does. Then only what the extension RENDERED:
-        // a generic fallback (the gateway's own content, no category) must not
-        // stop the app from showing the decrypted message once it has the
-        // room key; the app removes that fallback when it posts its own (see
-        // removeDeliveredRemoteNotification).
         guard notification.request.trigger is UNPushNotificationTrigger,
-          content.categoryIdentifier == self.extensionRenderedCategory
+          let payload = self.notificationDictionary(notification.request.content.userInfo),
+          self.strictNotificationRouteString(payload, keys: ["client_id", "clientId", "clientID"]) == clientId,
+          self.strictNotificationRouteString(payload, keys: ["room_id", "roomId", "roomID"]) == roomId,
+          self.strictNotificationRouteString(payload, keys: ["event_id", "eventId", "eventID"]) == eventId
         else { continue }
-        if let eventId = self.notificationString(content.userInfo, keys: ["event_id", "eventId", "eventID"]) {
-          eventIds.append(eventId)
+        if notification.request.content.userInfo[self.extensionRenderedMarker] as? Bool == true {
+          rendered = true
+        } else {
+          genericSeen = true
         }
       }
+      if self.developerModeEnabledForE10Measurement() {
+        NSLog("intergalactic_ios_local_message_gate phase=%@ remote=%@",
+              queryOnly ? "precheck" : "final",
+              rendered ? "rendered" : (genericSeen ? "generic" : "absent"))
+      }
       DispatchQueue.main.async {
-        result(eventIds)
+        result(rendered)
       }
     }
   }
 
-  /// The category the Notification Service Extension sets on content it
-  /// rendered itself (NotificationService.swift, richMessageCategory).
-  private let extensionRenderedCategory = "chat.intergalactic.rich_message.v1"
-
-  /// Removes the remote notifications for one event, rendered or generic,
-  /// because the app is about to post its own for it. Ids only; nothing is
-  /// read from the content.
-  private func handleRemoveDeliveredRemoteNotification(call: FlutterMethodCall, result: @escaping FlutterResult) {
+  /// Called only after the app's local message show has succeeded. Removal
+  /// remains asynchronous; the result is a request count, not an observation.
+  private func handleRemoveGenericRemoteMessageNotification(call: FlutterMethodCall, result: @escaping FlutterResult) {
     guard let arguments = call.arguments as? [String: Any],
-      let eventId = arguments["event_id"] as? String, !eventId.isEmpty
+      let clientId = validNotificationRouteString(arguments["client_id"]),
+      let roomId = validNotificationRouteString(arguments["room_id"]),
+      let eventId = validNotificationRouteString(arguments["event_id"])
+    else {
+      result(0)
+      return
+    }
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { notifications in
+      var ids: [String] = []
+      for notification in notifications {
+        guard notification.request.trigger is UNPushNotificationTrigger,
+          let payload = self.notificationDictionary(notification.request.content.userInfo),
+          self.strictNotificationRouteString(payload, keys: ["client_id", "clientId", "clientID"]) == clientId,
+          self.strictNotificationRouteString(payload, keys: ["room_id", "roomId", "roomID"]) == roomId,
+          self.strictNotificationRouteString(payload, keys: ["event_id", "eventId", "eventID"]) == eventId,
+          notification.request.content.userInfo[self.extensionRenderedMarker] as? Bool != true
+        else { continue }
+        ids.append(notification.request.identifier)
+      }
+      if !ids.isEmpty {
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+      }
+      if self.developerModeEnabledForE10Measurement() {
+        NSLog("intergalactic_ios_local_message_gate phase=post_show generic_remove_requested=%d", ids.count)
+      }
+      DispatchQueue.main.async { result(ids.count) }
+    }
+  }
+
+  // MARK: - Story remote route replacement
+  /// Acknowledges removal requests, not atomic replacement or visible delivery.
+  /// Never substitutes the event-only bridge when a route is incomplete.
+  private func handleRemoveDeliveredRemoteNotificationByRoute(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard let arguments = call.arguments as? [String: Any],
+      let clientId = validNotificationRouteString(arguments["client_id"]),
+      let roomId = validNotificationRouteString(arguments["room_id"]),
+      let eventId = validNotificationRouteString(arguments["event_id"])
     else {
       result(false)
       return
@@ -518,9 +564,12 @@ import UserNotifications
     let center = UNUserNotificationCenter.current()
     center.getDeliveredNotifications { notifications in
       let identifiers = notifications.compactMap { notification -> String? in
-        guard notification.request.trigger is UNPushNotificationTrigger else { return nil }
-        let userInfo = notification.request.content.userInfo
-        guard self.notificationString(userInfo, keys: ["event_id", "eventId", "eventID"]) == eventId else { return nil }
+        guard notification.request.trigger is UNPushNotificationTrigger,
+          let payload = self.notificationDictionary(notification.request.content.userInfo),
+          self.strictNotificationRouteString(payload, keys: ["client_id", "clientId", "clientID"]) == clientId,
+          self.strictNotificationRouteString(payload, keys: ["room_id", "roomId", "roomID"]) == roomId,
+          self.strictNotificationRouteString(payload, keys: ["event_id", "eventId", "eventID"]) == eventId
+        else { return nil }
         return notification.request.identifier
       }
       if !identifiers.isEmpty {
@@ -531,6 +580,39 @@ import UserNotifications
       }
     }
   }
+
+  private func validNotificationRouteString(_ value: Any?) -> String? {
+    guard let value = value as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      value.utf8.count <= 4096,
+      value.rangeOfCharacter(from: .controlCharacters) == nil
+    else { return nil }
+    return value
+  }
+
+  /// Same aliases/containers and depth ceiling as existing notification routing,
+  /// but no numeric coercion or conflicting alias acceptance for deletion.
+  private func strictNotificationRouteString(_ dictionary: [String: Any], keys: [String]) -> String? {
+    var found: Set<String> = []
+    var malformed = false
+    func collect(_ dictionary: [String: Any], depth: Int) {
+      guard depth <= 3 else { return }
+      for key in keys where dictionary[key] != nil {
+        if let value = validNotificationRouteString(dictionary[key]) {
+          found.insert(value)
+        } else {
+          malformed = true
+        }
+      }
+      for key in ["notification", "data", "custom", "payload", "matrix", "m", "content", "userInfo", "aps"] {
+        if let nested = notificationDictionary(dictionary[key]) {
+          collect(nested, depth: depth + 1)
+        }
+      }
+    }
+    collect(dictionary, depth: 0)
+    return !malformed && found.count == 1 ? found.first : nil
+  }
+  // MARK: - End story remote route replacement
 
   /// A room becomes read only after the timeline reaches its newest event.
   /// Remove that room's delivered APNs alerts, including generic fallbacks;
@@ -2445,16 +2527,18 @@ import UserNotifications
         self.openAppSettings(result: result)
       case "setBadgeCount":
         self.handleSetBadgeCount(call: call, result: result)
-      case "deliveredRemoteEventIds":
-        self.handleDeliveredRemoteEventIds(result: result)
       case "takePendingRemoteWake":
         self.handleTakePendingRemoteWake(result: result)
       case "remoteWakeElapsed":
         self.handleRemoteWakeElapsed(call: call, result: result)
       case "completeRemoteWake":
         self.handleCompleteRemoteWake(call: call, result: result)
-      case "removeDeliveredRemoteNotification":
-        self.handleRemoveDeliveredRemoteNotification(call: call, result: result)
+      case "prepareLocalMessageNotification":
+        self.handlePrepareLocalMessageNotification(call: call, result: result)
+      case "removeGenericRemoteMessageNotification":
+        self.handleRemoveGenericRemoteMessageNotification(call: call, result: result)
+      case "removeDeliveredRemoteNotificationByRoute":
+        self.handleRemoveDeliveredRemoteNotificationByRoute(call: call, result: result)
       case "removeDeliveredRemoteNotificationsForRoom":
         self.handleRemoveDeliveredRemoteNotificationsForRoom(call: call, result: result)
       default:

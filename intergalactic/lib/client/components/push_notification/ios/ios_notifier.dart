@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:intergalactic/client/components/push_notification/ios/ios_remote_wake.dart';
 import 'package:intergalactic/client/components/push_notification/notification_content.dart';
+import 'package:intergalactic/client/components/push_notification/modifiers/hide_content.dart';
 import 'package:intergalactic/client/components/push_notification/notification_identity.dart';
 import 'package:intergalactic/client/components/push_notification/notification_response_handler.dart';
 import 'package:intergalactic/client/components/push_notification/notifier.dart';
@@ -22,6 +23,42 @@ import 'package:intergalactic/utils/custom_uri.dart';
 import 'package:intergalactic/utils/notification_utils.dart';
 
 class IosNotifier with WidgetsBindingObserver implements Notifier {
+  IosNotifier({
+    FlutterLocalNotificationsPlugin? plugin,
+    DateTime Function()? now,
+    Duration operationTimeout = const Duration(seconds: 10),
+  }) : _plugin = plugin,
+       _operationTimeout = operationTimeout,
+       _now = now ?? DateTime.now;
+
+  final DateTime Function() _now;
+
+  final Duration _operationTimeout;
+  final Map<String, Future<void>> _storyOperationTails = {};
+  final Map<String, Set<Object>> _pendingStoryDeliveries = {};
+  final Map<(String, String, String), DateTime> _deliveredStoryEvents = {};
+
+  Future<void> _serializeStoryOperation(
+    String route,
+    Future<void> Function() action,
+  ) {
+    final operation = (_storyOperationTails[route] ?? Future<void>.value())
+        .then((_) => action());
+    final tail = operation.then<void>((_) {}, onError: (Object _) {});
+    _storyOperationTails[route] = tail;
+    unawaited(
+      tail.then((_) {
+        if (identical(_storyOperationTails[route], tail)) {
+          _storyOperationTails.remove(route);
+        }
+      }),
+    );
+    // Bound the caller, not the ownership lease. Platform futures cannot be
+    // cancelled: a late clear/show must finish before newer work on this room.
+    // An unresolved room cannot hold other rooms/accounts hostage.
+    return operation.timeout(_operationTimeout, onTimeout: () {});
+  }
+
   static const MethodChannel _channel = MethodChannel(
     "chat.intergalactic.app/ios_notifications",
   );
@@ -30,6 +67,18 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
   static const String _richMessageCategoryId =
       "chat.intergalactic.rich_message.v1";
   static const Duration _remoteRegistrationCooldown = Duration(seconds: 30);
+  // A plugin cancellation is numeric-ID-only. Keep the ID reserved from local
+  // show admission until the plugin cancellation replies, including after a
+  // bounded caller timeout. A different route uses a spare ID in that window
+  // so an old cancellation cannot remove its local alert.
+  static final Map<int, (Object, (String, String, String))>
+  _activeMessageLocalIds = {};
+  // IDs already shown in this process can remain delivered after the show
+  // future completes. Keep their route so a spare cannot overwrite one.
+  static final Map<int, (String, String, String)> _shownMessageLocalIds = {};
+  // The iOS plugin replies after requesting Notification Center removal, not
+  // after its visible effect. Do not reuse a canceled ID in this process.
+  static final Set<int> _cancelRequestedMessageIds = {};
   static const Duration _pusherRefreshCooldown = Duration(seconds: 5);
   // How often an app-resume is allowed to trigger a background pusher
   // reconcile. This is the watchdog that self-heals a stale APNs pusher (e.g.
@@ -55,6 +104,16 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
           'Reply',
           buttonTitle: 'Send',
           placeholder: 'Message',
+        ),
+        DarwinNotificationAction.plain(
+          RoomNotificationSnoozeDurationOption
+              .thirtyMinutes
+              .notificationActionId,
+          RoomNotificationSnoozeDurationOption.thirtyMinutes.actionLabel,
+        ),
+        DarwinNotificationAction.plain(
+          RoomNotificationSnoozeDurationOption.eightHours.notificationActionId,
+          RoomNotificationSnoozeDurationOption.eightHours.actionLabel,
         ),
         DarwinNotificationAction.plain(
           roomNotificationSnoozePickerActionId,
@@ -102,39 +161,121 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
     unawaited(NotificationResponseHandler.handle(details));
   }
 
-  /// Event ids of remote notifications the extension has delivered and the
-  /// user has not yet cleared. Empty on any failure: the caller's fallback is
-  /// to show its own notification, which is the pre-extension behaviour.
-  static Future<Set<String>> deliveredRemoteEventIds() async {
+  /// Read-only final check. A timed-out native answer cannot remove a generic
+  /// fallback before the local show has succeeded.
+  static Future<bool> hasRenderedRemoteMessageAtDispatch({
+    required String clientId,
+    required String roomId,
+    required String eventId,
+  }) async {
+    if (clientId.trim().isEmpty ||
+        roomId.trim().isEmpty ||
+        eventId.trim().isEmpty) {
+      return false;
+    }
     try {
-      final ids = await _channel.invokeMethod<List<Object?>>(
-        "deliveredRemoteEventIds",
-      );
-      return {
-        for (final id in ids ?? const <Object?>[])
-          if (id is String && id.isNotEmpty) id,
-      };
+      return await _channel
+              .invokeMethod<bool>("prepareLocalMessageNotification", {
+                "client_id": clientId,
+                "room_id": roomId,
+                "event_id": eventId,
+              })
+              .timeout(const Duration(seconds: 5)) ==
+          true;
     } on PlatformException {
-      return const {};
+      return false;
     } on MissingPluginException {
-      return const {};
+      return false;
+    } on TimeoutException {
+      return false;
     }
   }
 
-  /// Removes the extension's notification for [eventId], rendered or
-  /// generic, because the app is about to post its own. The generic case is
-  /// the one that matters: a push the extension could not decrypt (no room
-  /// key yet) shows the gateway's fallback, and once the app has the key its
-  /// decrypted notification should replace that, not sit beside it.
-  static Future<void> removeDeliveredRemoteNotification(String eventId) async {
+  /// Best-effort cleanup after a successful local show. A late native reply
+  /// can only remove a matching generic remote alert, never the local copy.
+  static Future<void> removeGenericRemoteMessageAfterShow({
+    required String clientId,
+    required String roomId,
+    required String eventId,
+  }) async {
+    if (clientId.trim().isEmpty ||
+        roomId.trim().isEmpty ||
+        eventId.trim().isEmpty)
+      return;
     try {
-      await _channel.invokeMethod<bool>("removeDeliveredRemoteNotification", {
-        "event_id": eventId,
-      });
+      await _channel
+          .invokeMethod<Object?>("removeGenericRemoteMessageNotification", {
+            "client_id": clientId,
+            "room_id": roomId,
+            "event_id": eventId,
+          })
+          .timeout(const Duration(seconds: 5));
     } on PlatformException {
       return;
     } on MissingPluginException {
       return;
+    } on TimeoutException {
+      return;
+    }
+  }
+
+  /// Query before stateful modifiers. Generic remote alerts are left in place
+  /// until the final gate confirms that a local alert will be dispatched.
+  static Future<bool> hasRenderedRemoteMessage({
+    required String clientId,
+    required String roomId,
+    required String eventId,
+  }) async {
+    if (clientId.trim().isEmpty ||
+        roomId.trim().isEmpty ||
+        eventId.trim().isEmpty) {
+      return false;
+    }
+    try {
+      return await _channel
+              .invokeMethod<bool>("prepareLocalMessageNotification", {
+                "client_id": clientId,
+                "room_id": roomId,
+                "event_id": eventId,
+                "query_only": true,
+              })
+              .timeout(const Duration(seconds: 5)) ==
+          true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    } on TimeoutException {
+      return false;
+    }
+  }
+
+  /// Story replacement never uses the legacy event-only removal fallback.
+  /// Missing/older native bridges preserve remote alerts and allow local delivery.
+  static Future<bool> removeDeliveredRemoteNotificationByRoute({
+    required String clientId,
+    required String roomId,
+    required String eventId,
+  }) async {
+    if (clientId.trim().isEmpty ||
+        roomId.trim().isEmpty ||
+        eventId.trim().isEmpty) {
+      return false;
+    }
+    try {
+      return await _channel
+              .invokeMethod<Object?>(
+                'removeDeliveredRemoteNotificationByRoute',
+                {'client_id': clientId, 'room_id': roomId, 'event_id': eventId},
+              )
+              .timeout(const Duration(seconds: 5)) ==
+          true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    } on TimeoutException {
+      return false;
     }
   }
 
@@ -840,60 +981,14 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
   Future<void> notify(NotificationContent notification) async {
     switch (notification) {
       case MessageNotificationContent _:
-        final isRichPreview = notification.allowsRichActions;
-        final attachmentType = notification.attachmentPresentation?.type;
-        final attachment =
-            isRichPreview &&
-                (attachmentType == NotificationAttachmentType.image ||
-                    attachmentType == NotificationAttachmentType.gif ||
-                    attachmentType == NotificationAttachmentType.sticker)
-            ? await _prepareRichImageAttachment(notification.attachedImage)
-            : null;
-        // The dedupe modifier let this through, so either the extension never
-        // delivered this event or it delivered the generic fallback; in the
-        // second case the app's copy replaces it.
-        await removeDeliveredRemoteNotification(notification.eventId);
-        return _showNotification(
-          id: NotificationIdentity.messageNotificationId(notification),
-          title: notification.senderName,
-          body:
-              notification.attachmentPresentation?.displayText ??
-              notification.content,
-          subtitle: notification.roomName,
-          payload: OpenRoomURI(
-            roomId: notification.roomId,
-            clientId: notification.clientId,
-          ).toString(),
-          threadIdentifier: NotificationIdentity.roomKeyForMessage(
-            notification,
-          ),
-          categoryIdentifier: isRichPreview
-              ? _richMessageCategoryId
-              : _roomSnoozeCategoryId,
-          attachments: attachment == null ? null : [attachment],
-        );
+        await notifyMessage(notification);
+        return;
       case StoryNotificationContent _:
         // An encrypted story event can reach the NSE before the host sync has
         // resolved story policy and content. Once the policy-approved story
         // notification is ready, replace that remote generic for the same
         // event instead of leaving both in Notification Center.
-        await removeDeliveredRemoteNotification(notification.eventId);
-        return _showNotification(
-          id: NotificationIdentity.storyNotificationId(notification),
-          title: notification.title,
-          body: notification.content,
-          subtitle: notification.roomName,
-          payload: OpenStoryURI(
-            roomId: notification.roomId,
-            clientId: notification.clientId,
-            storySenderId: notification.storySenderId,
-            storyId: notification.storyId,
-            storyEventId: notification.storyEventId,
-          ).toString(),
-          threadIdentifier: NotificationIdentity.roomKeyForStory(notification),
-          presentSound: notification.playSound,
-          categoryIdentifier: _roomSnoozeCategoryId,
-        );
+        return _notifyStory(notification);
       case CallNotificationContent _:
         return _showNotification(
           id: NotificationIdentity.callNotificationId(notification),
@@ -937,6 +1032,213 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
     }
   }
 
+  /// Returns whether a local message alert was actually requested. The
+  /// manager uses a suppressed result to discard a provisional photo stack.
+  Future<bool> notifyMessage(
+    MessageNotificationContent notification, {
+    bool forceShow = false,
+  }) async {
+    final plugin = _plugin;
+    if (plugin == null) return false;
+    final isRichPreview = notification.allowsRichActions;
+    final attachmentType = notification.attachmentPresentation?.type;
+    final attachment =
+        isRichPreview &&
+            (attachmentType == NotificationAttachmentType.image ||
+                attachmentType == NotificationAttachmentType.gif ||
+                attachmentType == NotificationAttachmentType.sticker)
+        ? await _prepareRichImageAttachment(
+            notification.attachedImage,
+          ).timeout(const Duration(seconds: 5), onTimeout: () => null)
+        : null;
+    // The NSE may have rendered after the manager's read-only precheck.
+    // Check again at this last platform boundary and preserve its private
+    // alert. Generic remote removal waits until local show succeeds.
+    if (!forceShow &&
+        await hasRenderedRemoteMessageAtDispatch(
+          clientId: notification.clientId,
+          roomId: notification.roomId,
+          eventId: notification.eventId,
+        ))
+      return false;
+    final route = (
+      notification.clientId,
+      notification.roomId,
+      notification.eventId,
+    );
+    final preferredId = NotificationIdentity.messageNotificationId(
+      notification,
+    );
+    var localId = preferredId;
+    if (_activeMessageLocalIds[preferredId]?.$2 == route) return false;
+    final preferredRoute = _shownMessageLocalIds[preferredId];
+    if (_activeMessageLocalIds.containsKey(preferredId) ||
+        _cancelRequestedMessageIds.contains(preferredId) ||
+        (preferredRoute != null && preferredRoute != route)) {
+      // Other iOS notification producers use nonnegative IDs. Message shows
+      // are immediate, so a negative spare cannot be pending from this path.
+      // Read delivered negatives from an earlier app process once, then
+      // reserve a free candidate against concurrent shows in this process.
+      Set<int> occupied;
+      try {
+        final delivered = await plugin.getActiveNotifications().timeout(
+          _operationTimeout,
+        );
+        occupied = {
+          for (final item in delivered)
+            if (item.id != null) item.id!,
+        };
+      } catch (_) {
+        return false;
+      }
+      for (var offset = 0; offset < 8; offset++) {
+        final candidate = -1 - ((preferredId + offset) & 0x7FFFFFFF);
+        final active = _activeMessageLocalIds[candidate];
+        final shownRoute = _shownMessageLocalIds[candidate];
+        if (active != null ||
+            _cancelRequestedMessageIds.contains(candidate) ||
+            (shownRoute != null && shownRoute != route) ||
+            (occupied.contains(candidate) && shownRoute != route))
+          continue;
+        localId = candidate;
+        break;
+      }
+    }
+    if (_activeMessageLocalIds.containsKey(localId) ||
+        _cancelRequestedMessageIds.contains(localId) ||
+        (_shownMessageLocalIds[localId] != null &&
+            _shownMessageLocalIds[localId] != route))
+      return false;
+    final owner = Object();
+    _activeMessageLocalIds[localId] = (owner, route);
+    _shownMessageLocalIds[localId] = route;
+    var cancellationPending = false;
+    void releaseId() {
+      if (identical(_activeMessageLocalIds[localId]?.$1, owner)) {
+        _activeMessageLocalIds.remove(localId);
+      }
+    }
+
+    try {
+      await _showNotification(
+        id: localId,
+        title: notification.senderName,
+        body:
+            notification.attachmentPresentation?.displayText ??
+            notification.content,
+        subtitle: notification.roomName,
+        payload: OpenRoomURI(
+          roomId: notification.roomId,
+          clientId: notification.clientId,
+          eventId: notification.eventId,
+        ).toString(),
+        threadIdentifier: NotificationIdentity.roomKeyForMessage(notification),
+        categoryIdentifier: isRichPreview
+            ? _richMessageCategoryId
+            : _roomSnoozeCategoryId,
+        attachments: attachment == null ? null : [attachment],
+        boundedBadge: true,
+      );
+      if (!forceShow) {
+        // The NSE can finish while the local show is in flight. Keep its
+        // private alert and withdraw only this event's local copy.
+        if (await hasRenderedRemoteMessageAtDispatch(
+          clientId: notification.clientId,
+          roomId: notification.roomId,
+          eventId: notification.eventId,
+        )) {
+          _cancelRequestedMessageIds.add(localId);
+          final settled = plugin
+              .cancel(localId)
+              .then<void>((_) {}, onError: (Object _, StackTrace __) {});
+          cancellationPending = true;
+          unawaited(settled.whenComplete(releaseId));
+          await settled.timeout(_operationTimeout, onTimeout: () {});
+          return false;
+        }
+        await removeGenericRemoteMessageAfterShow(
+          clientId: notification.clientId,
+          roomId: notification.roomId,
+          eventId: notification.eventId,
+        );
+      }
+      return true;
+    } finally {
+      if (!cancellationPending) releaseId();
+    }
+  }
+
+  Future<void> _notifyStory(StoryNotificationContent notification) {
+    final route = NotificationIdentity.roomKeyForStory(notification);
+    final ticket = Object();
+    _pendingStoryDeliveries.putIfAbsent(route, () => {}).add(ticket);
+    return _serializeStoryOperation(route, () async {
+      bool eligible() =>
+          _pendingStoryDeliveries[route]?.contains(ticket) == true &&
+          notification.clientId.trim().isNotEmpty &&
+          notification.roomId.trim().isNotEmpty &&
+          notification.eventId.trim().isNotEmpty &&
+          (notification.expiresAt?.isAfter(_now().toUtc()) ?? true) &&
+          (notification.canDisplay?.call() ?? true);
+      try {
+        if (_plugin == null || !eligible()) return;
+        await removeDeliveredRemoteNotificationByRoute(
+          clientId: notification.clientId,
+          roomId: notification.roomId,
+          eventId: notification.eventId,
+        );
+        // Policy, expiry or a read/clear can change while native lookup awaits.
+        if (!eligible()) return;
+        final now = _now().toUtc();
+        _deliveredStoryEvents.removeWhere((_, expiry) => !expiry.isAfter(now));
+        final key = (
+          notification.clientId,
+          notification.roomId,
+          notification.eventId,
+        );
+        if (_deliveredStoryEvents.containsKey(key)) return;
+        final processed = await NotificationModifierHideContent().process(
+          notification,
+        );
+        if (processed is! StoryNotificationContent || !eligible()) return;
+        await _showNotification(
+          id: NotificationIdentity.storyNotificationId(notification),
+          title: processed.title,
+          body: processed.content,
+          subtitle: processed.roomName,
+          payload: OpenStoryURI(
+            roomId: notification.roomId,
+            clientId: notification.clientId,
+            storySenderId: notification.storySenderId,
+            storyId: notification.storyId,
+            storyEventId: notification.storyEventId,
+          ).toString(),
+          threadIdentifier: NotificationIdentity.roomKeyForStory(notification),
+          presentSound: notification.playSound,
+          categoryIdentifier: _roomSnoozeCategoryId,
+          boundedBadge: true,
+        );
+        if (_deliveredStoryEvents.length >= 512) {
+          _deliveredStoryEvents.remove(_deliveredStoryEvents.keys.first);
+        }
+        _deliveredStoryEvents[key] =
+            notification.expiresAt ?? now.add(const Duration(hours: 24));
+      } finally {
+        _pendingStoryDeliveries[route]?.remove(ticket);
+        if (_pendingStoryDeliveries[route]?.isEmpty == true) {
+          _pendingStoryDeliveries.remove(route);
+        }
+      }
+    }).whenComplete(() {
+      // Also invalidate a queued or in-flight callback when its caller times
+      // out. A late native acknowledgement must not initiate a stale display.
+      _pendingStoryDeliveries[route]?.remove(ticket);
+      if (_pendingStoryDeliveries[route]?.isEmpty == true) {
+        _pendingStoryDeliveries.remove(route);
+      }
+    });
+  }
+
   Future<void> _showNotification({
     required int id,
     required String title,
@@ -947,6 +1249,7 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
     String? categoryIdentifier,
     List<DarwinNotificationAttachment>? attachments,
     bool presentSound = true,
+    bool boundedBadge = false,
   }) async {
     final badgeCount = _currentBadgeCount();
     final details = DarwinNotificationDetails(
@@ -969,7 +1272,13 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
       NotificationDetails(iOS: details),
       payload: payload,
     );
-    await _setBadgeCount(badgeCount);
+    if (boundedBadge) {
+      await _setBadgeCount(
+        badgeCount,
+      ).timeout(_operationTimeout, onTimeout: () {});
+    } else {
+      await _setBadgeCount(badgeCount);
+    }
   }
 
   Future<DarwinNotificationAttachment?> _prepareRichImageAttachment(
@@ -1081,6 +1390,14 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
 
   @override
   Future<void> clearNotifications(Room room) async {
+    _pendingStoryDeliveries.remove(NotificationIdentity.roomKeyForRoom(room));
+    await _serializeStoryOperation(
+      NotificationIdentity.roomKeyForRoom(room),
+      () => _clearNotifications(room),
+    );
+  }
+
+  Future<void> _clearNotifications(Room room) async {
     await removeDeliveredRemoteNotificationsForRoom(
       clientId: room.client.identifier,
       roomId: room.identifier,
@@ -1102,11 +1419,26 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
       await _plugin?.cancel(notification.id!);
     }
 
-    await _setBadgeCount(_currentBadgeCount(excludingRoom: room));
+    await _setBadgeCount(
+      _currentBadgeCount(excludingRoom: room),
+    ).timeout(_operationTimeout, onTimeout: () {});
   }
 
   @override
   Future<void> clearNotificationsByRoute({
+    required String clientId,
+    required String roomId,
+  }) async {
+    _pendingStoryDeliveries.remove(
+      NotificationIdentity.roomKey(clientId: clientId, roomId: roomId),
+    );
+    await _serializeStoryOperation(
+      NotificationIdentity.roomKey(clientId: clientId, roomId: roomId),
+      () => _clearNotificationsByRoute(clientId: clientId, roomId: roomId),
+    );
+  }
+
+  Future<void> _clearNotificationsByRoute({
     required String clientId,
     required String roomId,
   }) async {
@@ -1132,6 +1464,8 @@ class IosNotifier with WidgetsBindingObserver implements Notifier {
       await _plugin?.cancel(notification.id!);
     }
 
-    await _setBadgeCount(_currentBadgeCount());
+    await _setBadgeCount(
+      _currentBadgeCount(),
+    ).timeout(_operationTimeout, onTimeout: () {});
   }
 }

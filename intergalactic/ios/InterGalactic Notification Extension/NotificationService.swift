@@ -117,7 +117,7 @@ final class NotificationService: UNNotificationServiceExtension {
 enum NSEOutcome {
   /// `attachment` is an `NSEAttachment.Code` raw value.
   case rendered(UNNotificationContent, attachment: Int)
-  /// `stage` and `reason` are compile-time literals; `code` an integer.
+  /// `stage` and `reason` use fixed diagnostic classes; `code` is an integer.
   case generic(stage: String, reason: String, code: Int)
 }
 
@@ -216,8 +216,15 @@ final class NSEPipeline {
     }
     defer { database.close() }
 
-    guard let account = database.account() else {
-      return .generic(stage: "db_account", reason: "missing", code: 0)
+    let account: NSEDatabase.Account
+    switch database.account() {
+    case .failure(let failure):
+      return .generic(stage: "db_account", reason: failure.reason, code: failure.code)
+    case .success(let value):
+      guard let value else {
+        return .generic(stage: "db_account", reason: "missing", code: 0)
+      }
+      account = value
     }
 
     let fetch = NSEFetch(budget: budget)
@@ -302,6 +309,9 @@ final class NSEPipeline {
     replacement.subtitle = roomName.map { String($0.prefix(Self.maxNameCharacters)) } ?? ""
     replacement.body = String(body.prefix(Self.maxBodyCharacters))
     replacement.threadIdentifier = "\(payload.clientId)::\(payload.roomId)"
+    // Independent of the optional rich-action category. The app uses this
+    // marker to keep a readable NSE alert when it also sees a sync event.
+    replacement.userInfo["chat.intergalactic.nse_rendered.v1"] = true
     if rendering.richActions {
       replacement.categoryIdentifier = Self.richMessageCategory
     }
@@ -586,9 +596,9 @@ final class NSEDatabase {
     handle = nil
   }
 
-  /// busy / hot_journal / missing / other, by extended result code - the
-  /// segmentation the diagnostic counter is pre-registered to use.
+  /// Closed diagnostic classes from an extended SQLite result code.
   static func classify(_ extended: Int) -> String {
+    if extended == 776 { return "readonly_rollback" }
     let primary = extended & 0xff
     switch Int32(primary) {
     case SQLITE_BUSY, SQLITE_LOCKED: return "busy"
@@ -599,57 +609,79 @@ final class NSEDatabase {
     }
   }
 
-  func account() -> Account? {
+  func account() -> Result<Account?, NSEFailure> {
     // Exactly one client row per database by construction; anything else is
     // treated as missing rather than picking one (C4: no "first client").
-    let rows = query(
+    let result = queryChecked(
       "SELECT homeserver_url, token, user_id FROM client_data LIMIT 2",
       bindings: []
     )
+    let rows: [[String?]]
+    switch result {
+    case .failure(let failure): return .failure(failure)
+    case .success(let value): rows = value
+    }
     guard rows.count == 1, let row = rows.first,
       let homeserver = row[0], let token = row[1], let userId = row[2],
       !homeserver.isEmpty, !token.isEmpty, !userId.isEmpty
     else {
-      return nil
+      return .success(nil)
     }
-    return Account(homeserver: homeserver, token: token, userId: userId)
+    return .success(Account(homeserver: homeserver, token: token, userId: userId))
   }
 
-  func sessionPickle(roomId: String, sessionId: String) -> String? {
-    let rows = query(
+  func sessionPickle(roomId: String, sessionId: String) -> Result<String?, NSEFailure> {
+    switch queryChecked(
       "SELECT pickle FROM inbound_group_session WHERE room_id = ? AND session_id = ? LIMIT 1",
       bindings: [roomId, sessionId]
-    )
-    return rows.first?.first ?? nil
+    ) {
+    case .failure(let failure): return .failure(failure)
+    case .success(let rows): return .success(rows.first?.first ?? nil)
+    }
   }
 
   /// E5: read exactly the cached Megolm backup secret and no other SSSS
   /// record. This method is called only from the `session_missing` branch in
   /// `NSEDecrypt`; keeping the discriminator in the SQL prevents a caller from
   /// selecting either cross-signing secret by accident.
-  func backupPrivateKey() -> [UInt8]? {
-    guard let handle else { return nil }
+  func backupPrivateKey() -> Result<[UInt8]?, NSEFailure> {
+    guard let handle else { return .failure(NSEFailure(reason: "db_closed", code: 0)) }
     var statement: OpaquePointer?
     let sql = "SELECT content FROM s_s_s_s_cache_data WHERE type = ? LIMIT 2"
-    guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
-      let stmt = statement
-    else {
-      return nil
+    let prepareCode = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
+    guard prepareCode == SQLITE_OK, let stmt = statement else {
+      let extended = Int(sqlite3_extended_errcode(handle))
+      if let statement { sqlite3_finalize(statement) }
+      return .failure(NSEFailure(reason: "db_prepare_\(Self.classify(extended))", code: extended))
     }
     defer { sqlite3_finalize(stmt) }
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    sqlite3_bind_text(stmt, 1, "m.megolm_backup.v1", -1, transient)
-    guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+    let bindCode = sqlite3_bind_text(stmt, 1, "m.megolm_backup.v1", -1, transient)
+    guard bindCode == SQLITE_OK else {
+      let extended = Int(sqlite3_extended_errcode(handle))
+      return .failure(NSEFailure(reason: "db_bind_\(Self.classify(extended))", code: extended))
+    }
+    let firstStep = sqlite3_step(stmt)
+    if firstStep == SQLITE_DONE { return .success(nil) }
+    guard firstStep == SQLITE_ROW else {
+      let extended = Int(sqlite3_extended_errcode(handle))
+      return .failure(NSEFailure(reason: "db_step_\(Self.classify(extended))", code: extended))
+    }
     let byteCount = Int(sqlite3_column_bytes(stmt, 0))
     guard byteCount > 0, byteCount <= 64, let address = sqlite3_column_blob(stmt, 0) else {
-      return nil
+      return .failure(NSEFailure(reason: "backup_key_malformed", code: 0))
     }
     var encoded = Data(bytes: address, count: byteCount)
     // A second row is ambiguous even though `type` is expected to be the
     // primary key. Fail closed rather than selecting one.
-    guard sqlite3_step(stmt) == SQLITE_DONE else {
+    let secondStep = sqlite3_step(stmt)
+    guard secondStep == SQLITE_DONE else {
       encoded.resetBytes(in: 0..<encoded.count)
-      return nil
+      if secondStep == SQLITE_ROW {
+        return .failure(NSEFailure(reason: "backup_key_ambiguous", code: 0))
+      }
+      let extended = Int(sqlite3_extended_errcode(handle))
+      return .failure(NSEFailure(reason: "db_step_\(Self.classify(extended))", code: extended))
     }
     let remainder = encoded.count % 4
     if remainder != 0 {
@@ -657,10 +689,10 @@ final class NSEDatabase {
     }
     defer { encoded.resetBytes(in: 0..<encoded.count) }
     guard var decoded = Data(base64Encoded: encoded), decoded.count == 32 else {
-      return nil
+      return .failure(NSEFailure(reason: "backup_key_malformed", code: 0))
     }
     defer { decoded.resetBytes(in: 0..<decoded.count) }
-    return [UInt8](decoded)
+    return .success([UInt8](decoded))
   }
 
   func memberDisplayName(roomId: String, userId: String) -> String? {
@@ -757,18 +789,33 @@ final class NSEDatabase {
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
   }
 
-  /// Rows of optional text columns. Any error yields no rows; the caller
-  /// treats that as "not found", which is the fail-closed direction.
+  /// Optional presentation lookups remain best-effort after the event has
+  /// decrypted. Account and session lookup use queryChecked so SQL failures
+  /// cannot be mistaken for a missing local key.
   private func query(_ sql: String, bindings: [String]) -> [[String?]] {
-    guard let handle else { return [] }
+    switch queryChecked(sql, bindings: bindings) {
+    case .success(let rows): return rows
+    case .failure: return []
+    }
+  }
+
+  private func queryChecked(_ sql: String, bindings: [String]) -> Result<[[String?]], NSEFailure> {
+    guard let handle else { return .failure(NSEFailure(reason: "db_closed", code: 0)) }
     var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let stmt = statement else {
-      return []
+    let prepareCode = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
+    guard prepareCode == SQLITE_OK, let stmt = statement else {
+      let extended = Int(sqlite3_extended_errcode(handle))
+      if let statement { sqlite3_finalize(statement) }
+      return .failure(NSEFailure(reason: "db_prepare_\(Self.classify(extended))", code: extended))
     }
     defer { sqlite3_finalize(stmt) }
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     for (index, value) in bindings.enumerated() {
-      sqlite3_bind_text(stmt, Int32(index + 1), value, -1, transient)
+      let bindCode = sqlite3_bind_text(stmt, Int32(index + 1), value, -1, transient)
+      guard bindCode == SQLITE_OK else {
+        let extended = Int(sqlite3_extended_errcode(handle))
+        return .failure(NSEFailure(reason: "db_bind_\(Self.classify(extended))", code: extended))
+      }
     }
     var rows: [[String?]] = []
     while true {
@@ -784,11 +831,13 @@ final class NSEDatabase {
           }
         }
         rows.append(row)
+      } else if rc == SQLITE_DONE {
+        return .success(rows)
       } else {
-        break
+        let extended = Int(sqlite3_extended_errcode(handle))
+        return .failure(NSEFailure(reason: "db_step_\(Self.classify(extended))", code: extended))
       }
     }
-    return rows
   }
 }
 
@@ -1756,7 +1805,16 @@ enum NSEDecrypt {
     else {
       return .failure(NSEFailure(reason: "content_malformed", code: 0))
     }
-    if let pickle = database.sessionPickle(roomId: roomId, sessionId: sessionId) {
+    let localPickle: String?
+    switch database.sessionPickle(roomId: roomId, sessionId: sessionId) {
+    case .failure(let failure):
+      // A failed SQL lookup is not a missing session. In particular it must
+      // never enter the developer-only network backup branch below.
+      return .failure(failure)
+    case .success(let value):
+      localPickle = value
+    }
+    if let pickle = localPickle {
       switch decryptLocal(pickle: pickle, ciphertext: ciphertext, userId: userId) {
       case .failure(let failure):
         return .failure(failure)
@@ -1777,8 +1835,15 @@ enum NSEDecrypt {
     guard let version = NSEBackupVersion.load(container: container, clientId: clientId) else {
       return .failure(NSEFailure(reason: "backup_version_unavailable", code: 0))
     }
-    guard var privateKey = database.backupPrivateKey() else {
-      return .failure(NSEFailure(reason: "backup_key_unavailable", code: 0))
+    var privateKey: [UInt8]
+    switch database.backupPrivateKey() {
+    case .failure(let failure):
+      return .failure(failure)
+    case .success(let value):
+      guard let value else {
+        return .failure(NSEFailure(reason: "backup_key_unavailable", code: 0))
+      }
+      privateKey = value
     }
     defer { wipe(&privateKey) }
 

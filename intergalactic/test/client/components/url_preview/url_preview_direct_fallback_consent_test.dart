@@ -6,6 +6,7 @@ import 'package:intergalactic/client/matrix/components/url_preview/matrix_url_pr
 import 'package:intergalactic/client/matrix/components/url_preview/url_preview_durable_cache.dart';
 import 'package:intergalactic/client/matrix/components/url_preview/url_preview_fallback_fetcher.dart';
 import 'package:intergalactic/config/app_globals.dart' as globals;
+import 'package:intergalactic/config/preferences.dart';
 import 'package:matrix/matrix.dart' as matrix;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -96,8 +97,9 @@ void main() {
 
   test('granting the UNENCRYPTED preference does not unlock the fallback for '
       'an encrypted room', () async {
-    await globals.preferences.allowDirectUrlPreviewFallbackInUnencryptedChat
-        .set(true);
+    await globals.preferences.applyDirectUrlPreviewFallbackMode(
+      Preferences.directUrlPreviewFallbackUnencryptedOnly,
+    );
     var directCalls = 0;
     final component = componentWithDirectFetcher(() => directCalls++);
 
@@ -118,26 +120,11 @@ void main() {
     expect(result?.description, isNull);
   });
 
-  test('granting the ENCRYPTED preference does not unlock the fallback for an '
-      'unencrypted room', () async {
-    await globals.preferences.allowDirectUrlPreviewFallbackInE2EEChat.set(true);
-    var directCalls = 0;
-    final component = componentWithDirectFetcher(() => directCalls++);
-
-    final result = await component.buildPreviewData(
-      _FakeSdkClient(),
-      previewUrl(),
-      roomIsE2EE: false,
-    );
-
-    expect(directCalls, 0);
-    expect(result?.description, isNull);
-  });
-
   test('granting the matching preference unlocks the fallback for an '
       'unencrypted room', () async {
-    await globals.preferences.allowDirectUrlPreviewFallbackInUnencryptedChat
-        .set(true);
+    await globals.preferences.applyDirectUrlPreviewFallbackMode(
+      Preferences.directUrlPreviewFallbackUnencryptedOnly,
+    );
     var directCalls = 0;
     final component = componentWithDirectFetcher(() => directCalls++);
 
@@ -151,9 +138,12 @@ void main() {
     expect(result?.description, 'Direct description');
   });
 
-  test('granting the matching preference unlocks the fallback for an '
-      'encrypted room', () async {
-    await globals.preferences.allowDirectUrlPreviewFallbackInE2EEChat.set(true);
+  test('granting encrypted-preview and direct-fallback consent unlocks the '
+      'fallback for an encrypted room', () async {
+    await globals.preferences.applyUrlPreviewE2EEConsentChoice(allow: true);
+    await globals.preferences.applyDirectUrlPreviewFallbackMode(
+      Preferences.directUrlPreviewFallbackAllChats,
+    );
     var directCalls = 0;
     final component = componentWithDirectFetcher(() => directCalls++);
 
@@ -284,8 +274,9 @@ void main() {
       isFalse,
     );
 
-    await globals.preferences.allowDirectUrlPreviewFallbackInUnencryptedChat
-        .set(true);
+    await globals.preferences.applyDirectUrlPreviewFallbackMode(
+      Preferences.directUrlPreviewFallbackUnencryptedOnly,
+    );
 
     expect(
       globals.preferences.shouldAllowDirectUrlPreviewFallback(

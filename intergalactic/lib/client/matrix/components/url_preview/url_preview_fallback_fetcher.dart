@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -32,6 +33,23 @@ class UrlPreviewSiteIcon {
 }
 
 class UrlPreviewFallbackFetcher {
+  static final _permissionKey = Object();
+  static bool get _allowed =>
+      (Zone.current[_permissionKey] as bool Function()?)?.call() ?? true;
+  static Future<T> _withPermission<T>(
+    bool Function()? permission,
+    Future<T> Function() action,
+  ) {
+    final parent = Zone.current[_permissionKey] as bool Function()?;
+    return runZoned(
+      action,
+      zoneValues: {
+        _permissionKey: () =>
+            (parent?.call() ?? true) && (permission?.call() ?? true),
+      },
+    );
+  }
+
   static const Duration _requestTimeout = Duration(seconds: 4);
   static const int _maxImageBytes = 1024 * 1024 * 2;
   static const String _browserUserAgent =
@@ -74,7 +92,22 @@ class UrlPreviewFallbackFetcher {
     Uri uri, {
     Future<UrlPreviewData?> Function(Uri uri)? providerFetcher,
     Future<UrlPreviewSiteIcon?> Function(Uri uri)? siteIconFetcher,
+    bool Function()? isAllowed,
+  }) => _withPermission(
+    isAllowed,
+    () => _fetchPreview(
+      uri,
+      providerFetcher: providerFetcher,
+      siteIconFetcher: siteIconFetcher,
+    ),
+  );
+
+  static Future<UrlPreviewData?> _fetchPreview(
+    Uri uri, {
+    Future<UrlPreviewData?> Function(Uri uri)? providerFetcher,
+    Future<UrlPreviewSiteIcon?> Function(Uri uri)? siteIconFetcher,
   }) async {
+    if (!_allowed) return null;
     if (!_isHttpUri(uri)) {
       return null;
     }
@@ -112,19 +145,15 @@ class UrlPreviewFallbackFetcher {
   /// REVIEW 2026-09-09: that was the whole permission check when this was
   /// written, because `shouldPreferDirectFetch` unconditionally permitted a
   /// direct fetch to these hosts. It no longer does - permission is now ALSO
-  /// conditional on `preferences.shouldAllowDirectUrlPreviewFallback`, and
-  /// THIS METHOD DOES NOT CHECK IT. It is only safe today because its one
-  /// caller, `fetchPreview`, is only reached from
-  /// `MatrixUrlPreviewComponent._fetchDirectPreview`, which is itself only
-  /// called after that consent check has already passed. A new caller of
-  /// `fetchPreview` (or of `_withSiteIconFallback` directly) that skips that
-  /// check would reopen the exact disclosure a sibling call site
-  /// (`MatrixUrlPreviewComponent._withProviderSiteIcon`) was found doing.
+  /// conditional on the caller's room-specific direct-fetch permission. Its
+  /// captured predicate is rechecked after awaits and before every HTTP hop;
+  /// this helper does not choose an account or encryption-state policy.
   static Future<UrlPreviewData?> _withSiteIconFallback(
     Uri uri,
     UrlPreviewData? data,
     Future<UrlPreviewSiteIcon?> Function(Uri uri) fetchIcon,
   ) async {
+    if (!_allowed) return null;
     if (data == null || kIsWeb) {
       return data;
     }
@@ -134,6 +163,7 @@ class UrlPreviewFallbackFetcher {
     }
 
     final icon = await fetchIcon(uri);
+    if (!_allowed) return null;
     if (icon == null) {
       return data;
     }
@@ -143,6 +173,7 @@ class UrlPreviewFallbackFetcher {
       imageUri: icon.uri,
       imageWidth: icon.width,
       imageHeight: icon.height,
+      usesFallbackImage: true,
     );
   }
 
@@ -168,7 +199,13 @@ class UrlPreviewFallbackFetcher {
   /// icon that way needs the page fetch that has usually already failed or been
   /// blocked, which is the case this fallback exists for. `apple-touch-icon` is
   /// tried first because it is a large square mark rather than a 16px favicon.
-  static Future<UrlPreviewSiteIcon?> fetchSiteIcon(Uri uri) async {
+  static Future<UrlPreviewSiteIcon?> fetchSiteIcon(
+    Uri uri, {
+    bool Function()? isAllowed,
+  }) => _withPermission(isAllowed, () => _fetchSiteIcon(uri));
+
+  static Future<UrlPreviewSiteIcon?> _fetchSiteIcon(Uri uri) async {
+    if (!_allowed) return null;
     final origin = Uri(
       scheme: uri.scheme,
       host: uri.host,
@@ -179,10 +216,12 @@ class UrlPreviewFallbackFetcher {
       '/apple-touch-icon-precomposed.png',
       '/favicon.ico',
     ]) {
+      if (!_allowed) return null;
       final icon = await _fetchImage(
         origin.resolve(path).toString(),
         baseUri: origin,
       );
+      if (!_allowed) return null;
       if (icon != null) {
         return UrlPreviewSiteIcon(
           provider: icon.provider,
@@ -751,6 +790,7 @@ class UrlPreviewFallbackFetcher {
     int? height,
     String? userAgent,
   }) async {
+    if (!_allowed) return null;
     final resolved = _resolveUrl(imageUrl, baseUri);
     if (resolved == null || !_isHttpUri(resolved)) {
       return null;
@@ -796,6 +836,7 @@ class UrlPreviewFallbackFetcher {
       final bytesBuilder = BytesBuilder(copy: false);
       var receivedBytes = 0;
       await for (final chunk in response.stream) {
+        if (!_allowed) return null;
         receivedBytes += chunk.length;
         if (receivedBytes > _maxImageBytes) {
           throw StateError('Preview image exceeded the byte limit');
@@ -808,6 +849,7 @@ class UrlPreviewFallbackFetcher {
       }
 
       final dimensions = await _decodeImageDimensions(bytes);
+      if (!_allowed) return null;
       return _FetchedPreviewImage(
         provider: MemoryImage(bytes),
         uri: fetch.uri,
@@ -861,6 +903,7 @@ class UrlPreviewFallbackFetcher {
     var currentUri = uri;
 
     for (var redirects = 0; redirects <= 5; redirects += 1) {
+      if (!_allowed) return null;
       if (!isSafeDirectFetchUri(currentUri)) {
         _logDirectFetchBlocked(currentUri);
         return null;
@@ -870,11 +913,13 @@ class UrlPreviewFallbackFetcher {
         _logDirectFetchBlocked(currentUri);
         return null;
       }
+      if (!_allowed) return null;
 
       final request = http.Request("GET", currentUri)
         ..headers.addAll(headers)
         ..followRedirects = false;
       final response = await client.send(request).timeout(_requestTimeout);
+      if (!_allowed) return null;
 
       if (!_isRedirectStatus(response.statusCode)) {
         return (uri: currentUri, response: response);

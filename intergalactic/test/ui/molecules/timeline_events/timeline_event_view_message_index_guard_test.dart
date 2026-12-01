@@ -1,6 +1,13 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intergalactic/client/attachment.dart';
+import 'package:intergalactic/client/components/gif/klipy_media_loader.dart';
+import 'package:intergalactic/client/components/gif/klipy_message.dart';
+import 'package:intergalactic/ui/molecules/klipy_message_card.dart';
+import 'package:intergalactic/ui/molecules/timeline_events/timeline_view_entry.dart';
 import 'package:intergalactic/client/client.dart';
 import 'package:intergalactic/client/components/component.dart';
 import 'package:intergalactic/client/components/profile/profile_component.dart';
@@ -22,6 +29,100 @@ const String _oldestBody = 'the oldest message';
 const String _senderName = '@alice:example.org';
 
 void main() {
+  testWidgets(
+    'actual timeline entry revisions preserve pending and loaded provider playback',
+    (tester) async {
+      for (final pendingAtRefresh in [false, true]) {
+        SharedPreferences.setMockInitialValues({});
+        await globals.preferences.init();
+        await globals.preferences.layoutOverride.set('mobile');
+        final parsed = KlipyMessage.fromResult({
+          'id': 'public',
+          'media_formats': {
+            'gif': {
+              'url': 'https://static.klipy.com/public.gif',
+              'dims': [1, 1],
+            },
+          },
+        }, format: 'gif');
+        final playback = (await tester.runAsync(
+          () => KlipyMediaLoader(
+            fetch: (_) async => base64Decode(
+              'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+            ),
+          ).load(parsed),
+        ))!;
+        final loader = _TimelineKlipyLoader();
+        final event = _RefreshingKlipyEvent(parsed.toContent(), loader);
+        final timeline = _FakeTimeline(events: [event]);
+        final entryKey = GlobalKey<TimelineViewEntryState>();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.light().copyWith(
+              extensions: const [ThemeSettings()],
+            ),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: TimelineViewEntry(
+                  key: entryKey,
+                  timeline: timeline,
+                  initialIndex: 0,
+                  singleEvent: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Load once from KLIPY'));
+        // The timeline's quick-reaction double-tap recognizer delays this tap.
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
+        if (!pendingAtRefresh) {
+          loader.pending.complete(playback);
+          await tester.pumpAndSettle();
+          expect(loader.calls, 1);
+          expect(playback.firstFrame.image.debugDisposed, isFalse);
+          expect(find.text('Loading GIF from provider…'), findsNothing);
+          expect(
+            find.text('Could not load this GIF. The message is unchanged.'),
+            findsNothing,
+          );
+          expect(find.byType(RawImage), findsOneWidget);
+        }
+        final state = tester.state(find.byType(KlipyMessageCard));
+        final previous = tester
+            .widget<KlipyMessageCard>(find.byType(KlipyMessageCard))
+            .message;
+        final revision = entryKey.currentState!.eventUpdateRevision;
+        entryKey.currentState!.update(0);
+        await tester.pump();
+        expect(entryKey.currentState!.eventUpdateRevision, revision + 1);
+        expect(event.parses, greaterThanOrEqualTo(2));
+        expect(
+          identical(
+            previous,
+            tester
+                .widget<KlipyMessageCard>(find.byType(KlipyMessageCard))
+                .message,
+          ),
+          isFalse,
+        );
+        expect(tester.state(find.byType(KlipyMessageCard)), same(state));
+        if (pendingAtRefresh) {
+          expect(find.text('Loading GIF from provider…'), findsOneWidget);
+          loader.pending.complete(playback);
+          await tester.pumpAndSettle();
+        }
+        expect(find.byType(RawImage), findsOneWidget);
+        expect(playback.firstFrame.image.debugDisposed, isFalse);
+        expect(loader.calls, 1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        expect(playback.firstFrame.image.debugDisposed, isTrue);
+      }
+    },
+  );
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() async {
@@ -329,6 +430,38 @@ class _FakeTextMessageEvent implements TimelineEventMessage {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _RefreshingKlipyEvent extends _FakeTextMessageEvent {
+  final Map<String, dynamic> content;
+  final KlipyMediaLoader loader;
+  int parses = 0;
+  _RefreshingKlipyEvent(this.content, this.loader)
+    : super(id: r'$provider', body: '', seconds: 0);
+  @override
+  Widget buildFormattedContent({Timeline? timeline}) {
+    parses++;
+    return KlipyMessageCard(
+      key: ValueKey(('account', '!room:example.org', eventId)),
+      message: KlipyEnvelope.read(content).message,
+      loader: loader,
+    );
+  }
+}
+
+class _TimelineKlipyLoader extends KlipyMediaLoader {
+  final pending = Completer<KlipyPlayback>();
+  int calls = 0;
+  @override
+  bool get supported => true;
+  @override
+  Future<KlipyPlayback> load(
+    KlipyMessage message, {
+    bool Function()? isCurrent,
+  }) {
+    calls++;
+    return pending.future;
+  }
 }
 
 class _FakeTimeline extends Timeline {

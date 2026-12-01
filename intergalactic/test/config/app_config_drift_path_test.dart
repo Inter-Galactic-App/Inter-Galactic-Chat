@@ -6,6 +6,7 @@ import 'package:intergalactic/client/matrix/database/app_group/drift_database_lo
 import 'package:intergalactic/config/app_config.dart';
 import 'package:intergalactic/config/platform_utils.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 /// REVIEW R6 on NSE Phase B.
 ///
@@ -22,10 +23,13 @@ import 'package:path/path.dart' as p;
 /// override check inside the iOS branch turns them red.
 void main() {
   late Directory tempDir;
+  late PathProviderPlatform previousPathProvider;
   String? override;
 
   setUp(() {
     tempDir = Directory.systemTemp.createTempSync('ig-drift-path');
+    previousPathProvider = PathProviderPlatform.instance;
+    PathProviderPlatform.instance = _TestPathProvider(tempDir.path);
     override = null;
     AppConfig.environmentVariable = (name) =>
         name == 'INTERGALACTIC_DEV_PROFILE_DIR' ? override : null;
@@ -33,6 +37,7 @@ void main() {
 
   tearDown(() {
     AppConfig.environmentVariable = PlatformUtils.environmentVariable;
+    PathProviderPlatform.instance = previousPathProvider;
     DriftDatabaseLocation.debugSetAppGroupDriftRoot(null);
     if (tempDir.existsSync()) {
       tempDir.deleteSync(recursive: true);
@@ -47,8 +52,11 @@ void main() {
       );
 
       final path = await AppConfig.getDriftDatabasePath();
+      final resolved = await AppConfig.resolveDriftDatabaseLocation();
 
       expect(path, p.join(tempDir.path, 'db', 'account', 'drift'));
+      expect(resolved.root, path);
+      expect(resolved.authority, DriftDatabaseAuthority.devProfile);
     });
 
     test('resolves byte-identically to the previous delegation', () async {
@@ -84,12 +92,40 @@ void main() {
       DriftDatabaseLocation.debugSetAppGroupDriftRoot(root);
 
       expect(await AppConfig.getDriftDatabasePath(), root);
+      final resolved = await AppConfig.resolveDriftDatabaseLocation();
+      expect(resolved.root, root);
+      expect(resolved.authority, DriftDatabaseAuthority.appGroup);
     });
 
     test('is null until prepare() has made it authoritative', () {
       expect(DriftDatabaseLocation.appGroupDriftRoot, isNull);
     });
+    test('app-private fallback is a distinct location authority', () async {
+      final resolved = await AppConfig.resolveDriftDatabaseLocation();
+      expect(resolved.authority, DriftDatabaseAuthority.appPrivate);
+      expect(resolved.root, await AppConfig.getDriftDatabasePath());
+    });
+    test('unavailable App Group container keeps private authority', () async {
+      DriftDatabaseLocation.debugSetAppGroupDriftRoot(
+        p.join(tempDir.path, 'old-group', 'db', 'account', 'drift'),
+      );
+      await DriftDatabaseLocation.prepare(
+        host: _RecordingHost(),
+        platformIsIOS: true,
+      );
+      final resolved = await AppConfig.resolveDriftDatabaseLocation();
+      expect(resolved.authority, DriftDatabaseAuthority.appPrivate);
+      expect(resolved.root, await AppConfig.getDriftDatabasePath());
+    });
   });
+}
+
+class _TestPathProvider extends PathProviderPlatform {
+  _TestPathProvider(this.root);
+  final String root;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => root;
 }
 
 class _RecordingHost implements AppGroupStorageHost {

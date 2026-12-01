@@ -9,6 +9,22 @@ import 'package:intergalactic/client/components/activity/sources/spotify/spotify
 import 'package:intergalactic/client/components/activity/sources/spotify/spotify_token_store.dart';
 import 'package:intergalactic/debug/log.dart';
 
+class SpotifyPlaybackSample {
+  SpotifyPlaybackSample(
+    this.activity, {
+    int Function()? elapsedMilliseconds,
+    Stopwatch? observationClock,
+  }) : _elapsedMilliseconds = elapsedMilliseconds,
+       _elapsed = observationClock ?? (Stopwatch()..start());
+
+  final UserActivity activity;
+  final int Function()? _elapsedMilliseconds;
+  final Stopwatch _elapsed;
+
+  int get elapsedMilliseconds =>
+      _elapsedMilliseconds?.call() ?? _elapsed.elapsedMilliseconds;
+}
+
 class SpotifyActivitySource implements MusicActivitySource {
   SpotifyActivitySource({
     SpotifyAuthConfig? authConfig,
@@ -20,18 +36,25 @@ class SpotifyActivitySource implements MusicActivitySource {
     Duration pollInterval = const Duration(seconds: 8),
     Duration transientFailureGrace = const Duration(minutes: 3),
     DateTime Function()? clock,
-  })  : _authConfigProvider = authConfigProvider ??
-            (() =>
-                authConfig ??
-                const SpotifyAuthConfig(clientId: '', redirectUri: '')),
-        _tokenStore = tokenStore,
-        _enabled = enabled,
-        _apiClient = apiClient ?? SpotifyApiClient(),
-        _accountsClient = accountsClient ?? SpotifyAccountsClient(),
-        _pollInterval = pollInterval,
-        _transientFailureGrace = transientFailureGrace,
-        _clock = clock ?? DateTime.now;
+    Object? Function()? contextKey,
+    String? Function()? accountId,
+    this.onConnectionEvidence,
+  }) : _authConfigProvider =
+           authConfigProvider ??
+           (() =>
+               authConfig ??
+               const SpotifyAuthConfig(clientId: '', redirectUri: '')),
+       _contextKey = contextKey ?? (() => null),
+       _accountId = accountId ?? (() => null),
+       _tokenStore = tokenStore,
+       _enabled = enabled,
+       _apiClient = apiClient ?? SpotifyApiClient(),
+       _accountsClient = accountsClient ?? SpotifyAccountsClient(),
+       _pollInterval = pollInterval,
+       _transientFailureGrace = transientFailureGrace,
+       _clock = clock ?? DateTime.now;
 
+  final Future<void> Function(SpotifyPlaybackSnapshot)? onConnectionEvidence;
   final SpotifyAuthConfig Function() _authConfigProvider;
   final SpotifyTokenStore _tokenStore;
   final bool Function() _enabled;
@@ -42,11 +65,34 @@ class SpotifyActivitySource implements MusicActivitySource {
   final DateTime Function() _clock;
   final StreamController<UserActivity?> _controller =
       StreamController.broadcast();
+  final StreamController<SpotifyPlaybackSample?> _playbackController =
+      StreamController.broadcast();
+  SpotifyPlaybackSample? _playbackActivity;
 
   Timer? _timer;
   UserActivity? _activity;
   bool _polling = false;
   int _generation = 0;
+  final Object? Function() _contextKey;
+  final String? Function() _accountId;
+  Object? _generationContext;
+  Object? _activityContext;
+  Object get _contextSnapshot => (
+    _contextKey(),
+    authConfig.clientId,
+    authConfig.redirectUri,
+    authConfig.scopes.join(' '),
+    _enabled(),
+  );
+
+  void _rebind() {
+    _generation++;
+    _generationContext = _contextSnapshot;
+    _activityContext = null;
+    _setActivity(null);
+    _lastPlayableActivityAt = null;
+  }
+
   bool _running = false;
   bool _disposed = false;
   DateTime? _lastPlayableActivityAt;
@@ -60,10 +106,19 @@ class SpotifyActivitySource implements MusicActivitySource {
 
   @override
   UserActivity? get currentActivity =>
-      _isActive && _enabled() ? _activity : null;
+      _isActive && _enabled() && _activityContext == _contextSnapshot
+      ? _activity
+      : null;
 
   @override
   Stream<UserActivity?> get onActivityChanged => _controller.stream;
+
+  /// Local display samples from the existing poll; does not trigger a request.
+  Stream<SpotifyPlaybackSample?> get onPlaybackSample =>
+      _playbackController.stream;
+
+  SpotifyPlaybackSample? get currentPlaybackSample =>
+      currentActivity == null ? null : _playbackActivity;
 
   @visibleForTesting
   bool get debugHasActiveTimer => _timer?.isActive ?? false;
@@ -74,7 +129,7 @@ class SpotifyActivitySource implements MusicActivitySource {
       throw StateError('Cannot restart a disposed SpotifyActivitySource');
     }
 
-    _generation++;
+    _rebind();
     if (!_enabled()) {
       _running = false;
       _timer?.cancel();
@@ -110,6 +165,7 @@ class SpotifyActivitySource implements MusicActivitySource {
     _disposed = true;
     _generation++;
     await _controller.close();
+    await _playbackController.close();
   }
 
   @override
@@ -176,15 +232,16 @@ class SpotifyActivitySource implements MusicActivitySource {
         return;
     }
 
-    if (success) {
+    if (success && _isCurrentGeneration(generation)) {
       if (controlId == 'next' || controlId == 'previous') {
         await Future<void>.delayed(const Duration(milliseconds: 1200));
       }
-      await refresh();
+      if (_isCurrentGeneration(generation)) await refresh();
     }
   }
 
   Future<void> refresh() async {
+    if (_generationContext != _contextSnapshot) _rebind();
     final generation = _generation;
     if (!_isActive || !_enabled()) {
       _setActivity(null);
@@ -216,14 +273,18 @@ class SpotifyActivitySource implements MusicActivitySource {
     _polling = true;
     try {
       var playback = await _apiClient.getCurrentPlayback(tokens.accessToken);
+      final observationClock = Stopwatch()..start();
       if (!_isCurrentGeneration(generation)) {
         return;
       }
+      await onConnectionEvidence?.call(playback);
+      if (!_isCurrentGeneration(generation)) return;
       if (_holdCurrentPlayableForTransientFailure(playback)) {
         return;
       }
 
-      final trackUri = playback.trackUri ??
+      final trackUri =
+          playback.trackUri ??
           (playback.trackId == null
               ? null
               : 'spotify:track:${playback.trackId}');
@@ -246,6 +307,7 @@ class SpotifyActivitySource implements MusicActivitySource {
           playbackControlsEnabled: tokens.hasScopes(SpotifyAuthScopes.controls),
           libraryControlsEnabled: tokens.hasScopes(SpotifyAuthScopes.library),
         ),
+        observationClock: observationClock,
       );
     } catch (_) {
       final playback = const SpotifyPlaybackSnapshot(
@@ -261,6 +323,7 @@ class SpotifyActivitySource implements MusicActivitySource {
   }
 
   void notifySettingsChanged() {
+    _rebind();
     if (_disposed) {
       return;
     }
@@ -285,12 +348,17 @@ class SpotifyActivitySource implements MusicActivitySource {
     int generation,
     SpotifyAuthConfig config,
   ) async {
-    var tokens = await _tokenStore.read();
+    final store = captureSpotifyTokenStore(_tokenStore);
+    var tokens = await store.read();
     if (!_isCurrentGeneration(generation)) {
       return null;
     }
 
     if (tokens == null) {
+      await onConnectionEvidence?.call(
+        const SpotifyPlaybackSnapshot(state: SpotifyPlaybackState.notConnected),
+      );
+      if (!_isCurrentGeneration(generation)) return null;
       _setActivity(
         const SpotifyPlaybackSnapshot(
           state: SpotifyPlaybackState.notConnected,
@@ -306,6 +374,10 @@ class SpotifyActivitySource implements MusicActivitySource {
 
     final refreshToken = tokens.refreshToken;
     if (refreshToken == null || refreshToken.isEmpty) {
+      await onConnectionEvidence?.call(
+        const SpotifyPlaybackSnapshot(state: SpotifyPlaybackState.tokenExpired),
+      );
+      if (!_isCurrentGeneration(generation)) return null;
       _setActivity(
         const SpotifyPlaybackSnapshot(
           state: SpotifyPlaybackState.tokenExpired,
@@ -325,19 +397,26 @@ class SpotifyActivitySource implements MusicActivitySource {
         return null;
       }
 
-      await _tokenStore.write(tokens);
+      await store.write(tokens);
       if (!_isCurrentGeneration(generation)) {
         return null;
       }
 
       return tokens;
     } catch (error) {
+      if (!_isCurrentGeneration(generation)) return null;
       if (error is SpotifyAuthException && error.isInvalidGrant) {
-        await _tokenStore.clear();
+        await store.clear();
         if (!_isCurrentGeneration(generation)) {
           return null;
         }
 
+        await onConnectionEvidence?.call(
+          const SpotifyPlaybackSnapshot(
+            state: SpotifyPlaybackState.notConnected,
+          ),
+        );
+        if (!_isCurrentGeneration(generation)) return null;
         _setActivity(
           const SpotifyPlaybackSnapshot(
             state: SpotifyPlaybackState.notConnected,
@@ -380,16 +459,30 @@ class SpotifyActivitySource implements MusicActivitySource {
     return null;
   }
 
-  void _setActivity(UserActivity? activity) {
+  void _setActivity(UserActivity? activity, {Stopwatch? observationClock}) {
+    final generation = _generation;
+    final context = _contextSnapshot;
+    activity = activity?.copyWith(
+      matrixAccount: _accountId(),
+      isCurrent: () =>
+          _isCurrentGeneration(generation) && context == _contextSnapshot,
+    );
     if ((!_isActive && activity != null) || _controller.isClosed) {
       return;
     }
+
+    _playbackActivity = activity == null
+        ? null
+        : SpotifyPlaybackSample(activity, observationClock: observationClock);
+    if (!_playbackController.isClosed)
+      _playbackController.add(_playbackActivity);
 
     if (_sameActivity(activity)) {
       _recordPlayableActivity(activity);
       return;
     }
 
+    _activityContext = activity == null ? null : _contextSnapshot;
     _activity = activity;
     _recordPlayableActivity(activity);
     _controller.add(currentActivity);
@@ -398,6 +491,8 @@ class SpotifyActivitySource implements MusicActivitySource {
   void _clearActivity() {
     final hadActivity = _activity != null;
     _activity = null;
+    _playbackActivity = null;
+    if (!_playbackController.isClosed) _playbackController.add(null);
     if (hadActivity && !_controller.isClosed) {
       _controller.add(null);
     }
@@ -476,7 +571,11 @@ class SpotifyActivitySource implements MusicActivitySource {
   SpotifyAuthConfig get authConfig => _authConfigProvider();
 
   bool _isCurrentGeneration(int generation) {
-    return _isActive && generation == _generation && !_controller.isClosed;
+    return _isActive &&
+        generation == _generation &&
+        _generationContext == _contextSnapshot &&
+        _enabled() &&
+        !_controller.isClosed;
   }
 
   bool _sameActivity(UserActivity? activity) {

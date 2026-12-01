@@ -67,3 +67,19 @@ class InMemorySpotifyTokenStore implements SpotifyTokenStore {
     _tokens = tokens;
   }
 }
+
+/// The caller captures one immutable store before awaiting a provider operation.
+/// A dynamic facade is only for existing UI access, never a late write target.
+class SelectedSpotifyTokenStore implements SpotifyTokenStore {
+  SelectedSpotifyTokenStore(this.select);
+  final SpotifyTokenStore Function() select;
+  @override
+  Future<SpotifyTokenSet?> read() => select().read();
+  @override
+  Future<void> write(SpotifyTokenSet tokens) => select().write(tokens);
+  @override
+  Future<void> clear() => select().clear();
+}
+
+SpotifyTokenStore captureSpotifyTokenStore(SpotifyTokenStore store) =>
+    store is SelectedSpotifyTokenStore ? store.select() : store;

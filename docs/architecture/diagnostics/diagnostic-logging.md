@@ -194,3 +194,16 @@ list. It does not delete release logs, build logs, caches, or unrelated files.
 
 These flags are runtime diagnostics only. They must not alter Matrix sync,
 notification delivery, call behavior, or media behavior.
+
+## Repeated transient network callbacks
+
+Reports can contain network exceptions observed by Dart when an asynchronous
+error is introduced, including ones handled before an operation completes.
+The Windows maintenance build logs the first callback in each bounded
+diagnostic class and summarizes repeats in a one-minute window. The classes
+use fixed error, target, caller and Matrix endpoint labels. A repeat count
+in a callback summary does not indicate that those requests failed.
+
+The Matrix HTTP client still logs and propagates terminal request failures.
+The callback budget does not alter resolution, requests, retries, crash
+markers, or report upload policy.

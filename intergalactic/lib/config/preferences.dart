@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:intergalactic/client/components/push_notification/room_notification_snooze.dart';
+import 'package:intergalactic/config/account_integration_settings.dart';
 import 'package:intergalactic/config/build_config.dart';
 import 'package:intergalactic/config/layout_config.dart';
 import 'package:intergalactic/config/platform_utils.dart';
@@ -134,20 +135,14 @@ class Preferences {
   static const String _urlPreviewInE2EEChatConsentCompleted =
       "url_preview_in_e2ee_chat_consent_completed";
 
-  // Independent per REVIEW/owner/S&C 2026-09-09: the two settings below gate
-  // the DIRECT third-party fetch fallback specifically, not whether a preview
-  // happens at all. Homeserver/service-proxied previews are now preferred
-  // unconditionally in both room types; direct fetch is only ever attempted
-  // as a fallback when the service result is insufficient, and only when the
-  // user has opted in for THAT room's encryption state. The two states carry
-  // different privacy arguments (an unencrypted room's homeserver already
-  // holds the plaintext URL, so proxying discloses nothing new there; an
-  // encrypted room's homeserver does not, so a direct fetch there discloses
-  // to a CDN what proxying would otherwise disclose to the server operator
-  // instead) - S&C's ruling is that one mechanism cannot be optimal for both,
-  // so the opt-in is not shared between them. Both default false: this is an
-  // opt-in, not a migrated setting, and per the owner there is no existing
-  // population to grandfather.
+  static const String directUrlPreviewFallbackOff = 'off';
+  static const String directUrlPreviewFallbackUnencryptedOnly =
+      'unencrypted_only';
+  static const String directUrlPreviewFallbackAllChats = 'all_chats';
+  static const String _directUrlPreviewFallbackMode =
+      'direct_url_preview_fallback_mode';
+
+  // Legacy per-room-state grants are retained only for one-time migration.
   static const String _allowDirectUrlPreviewFallbackInE2EEChat =
       "allow_direct_url_preview_fallback_e2ee";
   static const String _allowDirectUrlPreviewFallbackInUnencryptedChat =
@@ -225,6 +220,7 @@ class Preferences {
       // has written since - which is exactly what the background-message
       // entry points calling `init()` per message were written to get.
       await refreshFromDisk();
+      await _migrateOptionalServices(store);
       return;
     }
 
@@ -233,10 +229,18 @@ class Preferences {
     await _migrateLegacyPushGateway();
     await _migrateAndroidPushTransportMode();
     await _migrateUrlPreviewE2EEConsentChoice();
+    await _migrateDirectUrlPreviewFallbackMode();
     await _migrateNotificationPreviewPrivacyChoice();
     await _migrateWindowsDeepFilterNetBaseline();
+    await _migrateOptionalServices(store);
     await _rememberBundledIntegrationDefaults();
     isInit = true;
+  }
+
+  Future<void> _migrateOptionalServices(SharedPreferences store) async {
+    try {
+      await AccountIntegrationSettings(store).migrateLegacy();
+    } catch (_) {}
   }
 
   /// Re-reads every preference from disk into this isolate's cache.
@@ -477,6 +481,38 @@ class Preferences {
     }
 
     await prefs.setBool(_urlPreviewInE2EEChatConsentCompleted, true);
+  }
+
+  Future<void> _migrateDirectUrlPreviewFallbackMode() async {
+    final prefs = _preferences;
+    if (prefs == null || prefs.containsKey(_directUrlPreviewFallbackMode)) {
+      return;
+    }
+
+    final hasLegacyE2EE = prefs.containsKey(
+      _allowDirectUrlPreviewFallbackInE2EEChat,
+    );
+    final hasLegacyUnencrypted = prefs.containsKey(
+      _allowDirectUrlPreviewFallbackInUnencryptedChat,
+    );
+    if (!hasLegacyE2EE && !hasLegacyUnencrypted) {
+      await prefs.setString(
+        _directUrlPreviewFallbackMode,
+        directUrlPreviewFallbackOff,
+      );
+      return;
+    }
+
+    final allowEncrypted =
+        prefs.getBool(_allowDirectUrlPreviewFallbackInE2EEChat) == true;
+    final allowUnencrypted =
+        prefs.getBool(_allowDirectUrlPreviewFallbackInUnencryptedChat) == true;
+    final mode = !allowUnencrypted
+        ? directUrlPreviewFallbackOff
+        : allowEncrypted
+        ? directUrlPreviewFallbackAllChats
+        : directUrlPreviewFallbackUnencryptedOnly;
+    await prefs.setString(_directUrlPreviewFallbackMode, mode);
   }
 
   String _normalizePushGatewayHost(String value) {
@@ -1748,20 +1784,28 @@ class Preferences {
     await urlPreviewInE2EEChatConsentCompleted.set(true);
   }
 
-  /// Whether a direct, third-party URL preview fetch may run as a fallback
-  /// for a room whose encryption state is [roomIsE2EE].
-  ///
-  /// This does not gate previews overall - the homeserver/service path is
-  /// unconditional in an unencrypted room and gated by
-  /// [shouldAllowUrlPreviewInE2EEChat] in an encrypted one. It gates only
-  /// whether, if that preferred path comes back insufficient, a direct fetch
-  /// to a third-party CDN may be attempted instead - the disclosure the user
-  /// must have chosen, per room type, rather than one service availability
-  /// picked for them.
+  /// Whether a direct third-party fetch may run after service preview failure.
   bool shouldAllowDirectUrlPreviewFallback({required bool roomIsE2EE}) {
-    return roomIsE2EE
-        ? allowDirectUrlPreviewFallbackInE2EEChat.value
-        : allowDirectUrlPreviewFallbackInUnencryptedChat.value;
+    return switch (directUrlPreviewFallbackMode.value) {
+      directUrlPreviewFallbackAllChats => true,
+      directUrlPreviewFallbackUnencryptedOnly => !roomIsE2EE,
+      _ => false,
+    };
+  }
+
+  Future<void> applyDirectUrlPreviewFallbackMode(String mode) async {
+    if (!{
+      directUrlPreviewFallbackOff,
+      directUrlPreviewFallbackUnencryptedOnly,
+      directUrlPreviewFallbackAllChats,
+    }.contains(mode)) {
+      throw ArgumentError.value(
+        mode,
+        'mode',
+        'Unknown direct preview fallback mode',
+      );
+    }
+    await directUrlPreviewFallbackMode.set(mode);
   }
 
   Future<void> applyNotificationPreviewPrivacyChoice(String value) async {
@@ -2002,6 +2046,12 @@ class Preferences {
     defaultValue: true,
   );
 
+  // Direct recipient playback needs its own fresh choice, never legacy autoplay.
+  BoolPreference gifPlaybackEnabled = BoolPreference(
+    "gif_playback.klipy_direct_consent_v1",
+    defaultValue: false,
+  );
+
   NullableStringPreference gifSearchLastBuildRelayBaseUrl =
       NullableStringPreference(
         gifSearchLastBuildRelayBaseUrlKey,
@@ -2032,16 +2082,10 @@ class Preferences {
     defaultValue: false,
   );
 
-  BoolPreference allowDirectUrlPreviewFallbackInE2EEChat = BoolPreference(
-    _allowDirectUrlPreviewFallbackInE2EEChat,
-    defaultValue: false,
+  StringPreference directUrlPreviewFallbackMode = StringPreference(
+    _directUrlPreviewFallbackMode,
+    defaultValue: directUrlPreviewFallbackAllChats,
   );
-
-  BoolPreference allowDirectUrlPreviewFallbackInUnencryptedChat =
-      BoolPreference(
-        _allowDirectUrlPreviewFallbackInUnencryptedChat,
-        defaultValue: false,
-      );
 
   StringPreference matrixKeySharingPolicy = StringPreference(
     "matrix_key_sharing_policy",

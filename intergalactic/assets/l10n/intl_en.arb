@@ -5673,4 +5673,377 @@
       "notes": {}
     }
   }
+,
+  "labelAdditionalUrlPreviewPrivacy": "Additional URL preview privacy",
+  "@labelAdditionalUrlPreviewPrivacy": {
+    "description": "Link from General media settings to direct preview fallback choices",
+    "type": "text",
+    "placeholders": {}
+  },
+  "labelAdditionalUrlPreviewPrivacyDescription": "Choose direct preview fallback under Optional Services when your homeserver supports link previews.",
+  "@labelAdditionalUrlPreviewPrivacyDescription": {
+    "description": "Explains where direct preview fallback choices are located",
+    "type": "text",
+    "placeholders": {}
+  },
+  "labelGifPlaybackDescription": "GIFs automatically play in timeline. This contacts KLIPY directly and may disclose your network address and viewing time. Room encryption does not hide this request.",
+  "@labelGifPlaybackDescription": {
+    "description": "Privacy implications of direct-provider timeline GIF playback",
+    "type": "text",
+    "placeholders": {}
+  },
+  "labelGifPlaybackToggle": "Enable GIF playback",
+  "@labelGifPlaybackToggle": {
+    "description": "Label for independent direct-provider timeline GIF playback consent",
+    "type": "text",
+    "placeholders": {}
+  },
+  "labelGifSearchApiKeyDescriptionV2": "Live search and previews contact KLIPY directly after consent. Shared messages retain provider links, not Matrix copies. For more info see FAQ.",
+  "@labelGifSearchApiKeyDescriptionV2": {
+    "description": "Explains direct-provider GIF consent and inactive previous relay setup",
+    "type": "text",
+    "placeholders": {}
+  },
+  "labelGifSearchToggleV2": "GIF search",
+  "@labelGifSearchToggleV2": {
+    "description": "Label for the toggle for enabling and disabling GIF search",
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesAccountUnavailable": "Account settings unavailable",
+  "@optionalServicesAccountUnavailable": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesAccountUnavailableDetail": "The Matrix account or local settings are not ready. Your saved choices have not changed.",
+  "@optionalServicesAccountUnavailableDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesAdvertised": "Advertised by your homeserver",
+  "@optionalServicesAdvertised": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesAssignKey": "Assign retained key to this account",
+  "@optionalServicesAssignKey": {
+    "type": "text",
+    "placeholders": {},
+    "description": "Inactive retained GIF key account association"
+  },
+  "optionalServicesAssignRelay": "Use relay for this account",
+  "@optionalServicesAssignRelay": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesAvailable": "Advertised",
+  "@optionalServicesAvailable": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesChecking": "Checking",
+  "@optionalServicesChecking": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesClearKey": "Remove key association; keep original",
+  "@optionalServicesClearKey": {
+    "type": "text",
+    "placeholders": {},
+    "description": "Inactive retained GIF key account association"
+  },
+  "optionalServicesClose": "Close",
+  "@optionalServicesClose": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesCustom": "Custom",
+  "@optionalServicesCustom": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesCustomGifUrl": "GIF relay HTTPS URL",
+  "@optionalServicesCustomGifUrl": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesCustomPreviewUrl": "Preview service HTTPS URL",
+  "@optionalServicesCustomPreviewUrl": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesCustomSource": "Custom URL; availability not checked",
+  "@optionalServicesCustomSource": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesDestination": "Saved destination",
+  "@optionalServicesDestination": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesDraft": "Not saved",
+  "@optionalServicesDraft": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesFailureDetail": "No new service was selected. Your saved choices are kept; you can retry or choose Custom or Off.",
+  "@optionalServicesFailureDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesFailureTitle": "Could not check your homeserver",
+  "@optionalServicesFailureTitle": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesGif": "GIF search",
+  "@optionalServicesGif": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesGifDetail": "These GIF choices are saved for this account. GIF search currently uses the separate setup in General > Media.",
+  "@optionalServicesGifDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesHomeserver": "Use homeserver",
+  "@optionalServicesHomeserver": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesInactive": "Not active",
+  "@optionalServicesInactive": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesInactiveDetail": "Homeserver discovery is unavailable for this account on this device. Saved choices are kept.",
+  "@optionalServicesInactiveDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesInvalidUrl": "Use an HTTPS URL with a public DNS hostname, a plain path, and no credentials, query or fragment.",
+  "@optionalServicesInvalidUrl": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesKeyOtherAccount": "The retained key is associated with another Matrix account.",
+  "@optionalServicesKeyOtherAccount": {
+    "type": "text",
+    "placeholders": {},
+    "description": "Inactive retained GIF key account association"
+  },
+  "optionalServicesKeySetup": "Personal provider-key setup",
+  "@optionalServicesKeySetup": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesKeySetupDetail": "Account-specific provider-key entry is not available here yet. Existing device-wide GIF setup remains in General > Media.",
+  "@optionalServicesKeySetupDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesLegacyAccount": "Assign only to this account:",
+  "@optionalServicesLegacyAccount": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesLegacyDetail": "Older explicit setup is retained. Review it to choose whether to use a saved relay for this account.",
+  "@optionalServicesLegacyDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesLegacyKey": "A saved provider key remains unassigned. It will not be copied or sent to a relay. Account-specific provider-key setup is not available here yet.",
+  "@optionalServicesLegacyKey": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesLegacyReview": "Review older setup",
+  "@optionalServicesLegacyReview": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesLegacyTitle": "Older setup needs your choice",
+  "@optionalServicesLegacyTitle": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesLoadingDetail": "You can still save Custom or Off. A later refresh will not replace your choice.",
+  "@optionalServicesLoadingDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesLoadingTitle": "Checking your homeserver",
+  "@optionalServicesLoadingTitle": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesMissingDetail": "You can save a custom HTTPS service or choose Off. No other optional provider is selected automatically.",
+  "@optionalServicesMissingDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesMissingTitle": "Your homeserver does not offer this service",
+  "@optionalServicesMissingTitle": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesNoAccount": "No account selected",
+  "@optionalServicesNoAccount": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesNoAccountDetail": "Sign in with a Matrix account to save optional service choices.",
+  "@optionalServicesNoAccountDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesNone": "None",
+  "@optionalServicesNone": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesNotActive": "How these choices are used",
+  "@optionalServicesNotActive": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesNotActiveDetail": "Link previews use the selected service where this device supports it. Standard Matrix previews and privacy choices still apply. GIF search keeps its separate setup in General > Media.",
+  "@optionalServicesNotActiveDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesNotOffered": "Not offered",
+  "@optionalServicesNotOffered": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesOff": "Off",
+  "@optionalServicesOff": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPreview": "Optional link-preview service",
+  "@optionalServicesPreview": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPreviewDetail": "An optional service in addition to standard Matrix link previews.",
+  "@optionalServicesPreviewDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPrivacy": "Direct preview fallback",
+  "@optionalServicesPrivacy": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPrivacyAllChats": "All chats",
+  "@optionalServicesPrivacyAllChats": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPrivacyDetail": "Applies to all accounts on this device when the homeserver or selected preview service returns an incomplete preview.",
+  "@optionalServicesPrivacyDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPrivacyMoreInfo": "About direct preview fallback",
+  "@optionalServicesPrivacyMoreInfo": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPrivacyMoreInfoDetail": "The app first uses your homeserver or selected preview service. If that preview is incomplete, direct fallback may fetch supported TikTok, Instagram, or Reddit metadata, thumbnails, or site icons. The provider or image host may receive your IP address; the homeserver, service, and linked site may receive the URL.",
+  "@optionalServicesPrivacyMoreInfoDetail": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPrivacyOff": "Off",
+  "@optionalServicesPrivacyOff": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesPrivacyUnencryptedOnly": "In unencrypted chats only",
+  "@optionalServicesPrivacyUnencryptedOnly": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesRetainedKeyDetail": "Previous GIF key is retained but inactive. Assigning it does not enable search or send it to a provider.",
+  "@optionalServicesRetainedKeyDetail": {
+    "type": "text",
+    "placeholders": {},
+    "description": "Inactive retained GIF key account association"
+  },
+  "optionalServicesRetry": "Retry",
+  "@optionalServicesRetry": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesRevalidated": "Advertised; checked before use",
+  "@optionalServicesRevalidated": {
+    "description": "Observed capability without a reusable endpoint; not activation",
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesRevalidatedDetail": "Your homeserver advertised this service. Its address is not cached; discovery is checked again before use. Existing privacy choices still apply.",
+  "@optionalServicesRevalidatedDetail": {
+    "description": "No-cache discovery status is presentation only and does not grant consent",
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesSaveFailed": "Could not save this choice. Your previously saved choice is kept. Please try again.",
+  "@optionalServicesSaveFailed": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesSaveUrl": "Save URL",
+  "@optionalServicesSaveUrl": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesSaved": "Saved",
+  "@optionalServicesSaved": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesSaving": "Saving",
+  "@optionalServicesSaving": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesScope": "Saved for this account on this device. Not synced.",
+  "@optionalServicesScope": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesSetUp": "Set up custom service",
+  "@optionalServicesSetUp": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesSource": "Source",
+  "@optionalServicesSource": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesTitle": "Optional Services",
+  "@optionalServicesTitle": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesUnavailable": "Unavailable",
+  "@optionalServicesUnavailable": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesUserChoice": "Your choice",
+  "@optionalServicesUserChoice": {
+    "type": "text",
+    "placeholders": {}
+  },
+  "optionalServicesValidationHelp": "Checks address format only. No search, preview request or availability check is sent.",
+  "@optionalServicesValidationHelp": {
+    "type": "text",
+    "placeholders": {}
+  }
 }

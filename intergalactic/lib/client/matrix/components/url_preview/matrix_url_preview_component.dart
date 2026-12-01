@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:intergalactic/client/components/url_preview/url_preview_component.dart';
@@ -14,14 +13,18 @@ import 'package:intergalactic/client/room.dart';
 import 'package:intergalactic/client/timeline.dart';
 import 'package:intergalactic/client/timeline_events/timeline_event.dart';
 import 'package:intergalactic/client/timeline_events/timeline_event_message.dart';
-import 'package:intergalactic/config/build_config.dart';
+import 'package:intergalactic/config/account_integration_settings.dart';
+import 'package:intergalactic/config/homeserver_service_registry.dart';
+import 'package:intergalactic/config/preferences/preference.dart';
+import 'package:intergalactic/client/optional_services/optional_preview_protocol.dart';
+import 'package:intergalactic/client/optional_services/optional_service_transport.dart'
+    show optionalServiceElapsed;
 import 'package:intergalactic/debug/log.dart';
 import 'package:intergalactic/main.dart';
 import 'package:intergalactic/utils/mime.dart';
 import 'package:intergalactic/utils/links/tracking_parameters_cleaner.dart';
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/widgets.dart';
-import 'package:http/http.dart' as http;
 import 'package:matrix/matrix.dart' as matrix;
 import 'package:matrix/matrix_api_lite.dart';
 
@@ -107,6 +110,14 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       LinkedHashMap();
   static final LinkedHashMap<String, DateTime>
   _longLivedInvalidEventCacheTimestamps = LinkedHashMap();
+  @visibleForTesting
+  static void clearSharedMemoryCachesForTesting() {
+    _longLivedCache.clear();
+    _longLivedInvalidCacheTimestamps.clear();
+    _longLivedEventCache.clear();
+    _longLivedInvalidEventCacheTimestamps.clear();
+  }
+
   @override
   MatrixClient client;
 
@@ -119,16 +130,17 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     UrlPreviewMatrixClientProvider? matrixClientProvider,
     UrlPreviewDurableCache? durableCache,
     IntergalacticPreviewResponseFetcher? intergalacticPreviewFetcher,
+    HomeserverServiceRegistry? Function()? registryProvider,
     DateTime Function()? now,
     Duration? previewBuildDeadline,
   }) : _responseFetcher = responseFetcher,
-       _directFetcher = directFetcher ?? UrlPreviewFallbackFetcher.fetchPreview,
-       _siteIconFetcher =
-           siteIconFetcher ?? UrlPreviewFallbackFetcher.fetchSiteIcon,
+       _directFetcher = directFetcher,
+       _siteIconFetcher = siteIconFetcher,
        _uriNormalizer = uriNormalizer,
        _matrixClientProvider = matrixClientProvider,
        _durableCache = durableCache ?? UrlPreviewDurableCache(),
        _intergalacticPreviewFetcher = intergalacticPreviewFetcher,
+       _registryProvider = registryProvider,
        _now = now ?? DateTime.now,
        _buildDeadline = previewBuildDeadline ?? _previewBuildDeadline;
 
@@ -138,11 +150,13 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   final Map<String, DateTime> _invalidEventCacheTimestamps = {};
   final Map<String, DateTime> _missingImageRefreshFailureTimestamps = {};
   final Map<String, Future<UrlPreviewData?>> _inFlight = {};
+  final Set<String> _imageRecoveryInFlight = {};
   final Map<String, Future<void>> _timelineWarmups = {};
   final Map<String, int> _timelineWarmupGenerations = {};
   final UrlPreviewResponseFetcher? _responseFetcher;
-  final UrlPreviewDirectFetcher _directFetcher;
-  final Future<UrlPreviewSiteIcon?> Function(Uri uri) _siteIconFetcher;
+  final UrlPreviewDirectFetcher? _directFetcher;
+  final Future<UrlPreviewSiteIcon?> Function(Uri uri)? _siteIconFetcher;
+  final HomeserverServiceRegistry? Function()? _registryProvider;
   final UrlPreviewUriNormalizer? _uriNormalizer;
   final UrlPreviewMatrixClientProvider? _matrixClientProvider;
   final UrlPreviewDurableCache _durableCache;
@@ -150,14 +164,203 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   final DateTime Function() _now;
   final Duration _buildDeadline;
 
+  static final _contextKey = Object();
+  _PreviewContext? get _context =>
+      Zone.current[_contextKey] as _PreviewContext?;
+  bool get _isCurrent => _context?.isCurrent ?? true;
+  String _cacheKey(Uri uri) => '${_context!.scope.key}|$uri';
+  @visibleForTesting
+  UrlPreviewCacheScope cacheScopeForTesting(Room room) =>
+      _captureContext(room).scope;
+  final _serviceStates = LinkedHashMap<String, _PreviewServiceState>();
+  final _legacyServiceState = _PreviewServiceState();
+  String? _lastContextKey;
+  Object? _supportOwner;
+  String? _supportAccount;
+
+  HomeserverServiceRegistry? _registry() => _registryProvider != null
+      ? _registryProvider()
+      : clientManager?.optionalServiceRegistry(client);
+
+  _PreviewServiceState _stateFor(String key) {
+    final state = _serviceStates.remove(key) ?? _PreviewServiceState();
+    _serviceStates[key] = state;
+    while (_serviceStates.length > 64)
+      _serviceStates.remove(_serviceStates.keys.first);
+    return state;
+  }
+
+  _PreviewServiceState get _serviceState =>
+      _context?.serviceState ??
+      (_lastContextKey == null
+          ? _legacyServiceState
+          : _stateFor(_lastContextKey!));
+
+  List<String> _privacyKeys(bool encrypted) => [
+    preferences.previewMediaInPublicRooms.key,
+    preferences.previewMediaInPrivateRooms.key,
+    if (encrypted) preferences.urlPreviewInE2EEChat.key,
+    if (encrypted) preferences.urlPreviewInE2EEChatConsentCompleted.key,
+    preferences.directUrlPreviewFallbackMode.key,
+  ];
+
+  _PreviewContext _captureContext(
+    Room? room, {
+    matrix.Client? sdk,
+    bool? encrypted,
+  }) {
+    final owner = client;
+    final registry = _registry();
+    final manager = clientManager;
+    final session = registry?.session ?? manager?.optionalServiceSession(owner);
+    final store = Preference.preferences;
+    final storeGeneration = Preference.storeIncarnation;
+    final roomEncrypted = encrypted ?? room!.isE2EE;
+    final keys = _privacyKeys(roomEncrypted);
+    final consent = Preference.generationFor(keys);
+    final choice = registry?.choiceGeneration;
+    try {
+      sdk ??= room == null
+          ? owner.getMatrixClient()
+          : _matrixClientForRoom(room);
+    } catch (_) {}
+    String? sdkAccount;
+    String matrixOrigin = '';
+    try {
+      sdkAccount = sdk?.userID;
+    } catch (_) {}
+    try {
+      matrixOrigin =
+          sdk?.homeserver?.toString() ?? sdk?.baseUri.toString() ?? '';
+    } catch (_) {}
+    final account =
+        registry?.matrixUserId ?? sdkAccount ?? '@unbound:${owner.identifier}';
+    final capturedSdk = sdk;
+    bool current() {
+      if (_registryProvider == null &&
+          manager != null &&
+          (!identical(clientManager, manager) || session == null))
+        return false;
+      if (_registryProvider == null &&
+          manager == null &&
+          _responseFetcher == null &&
+          _matrixClientProvider == null &&
+          _intergalacticPreviewFetcher == null &&
+          _directFetcher == null &&
+          _siteIconFetcher == null)
+        return false;
+      if (!identical(client, owner) ||
+          !identical(Preference.preferences, store) ||
+          Preference.storeIncarnation != storeGeneration ||
+          Preference.generationFor(keys) != consent ||
+          session?.isCurrent == false ||
+          (_registryProvider != null &&
+              !identical(_registryProvider(), registry)) ||
+          registry?.choiceGeneration != choice ||
+          (registry != null &&
+              sdkAccount != null &&
+              sdkAccount != registry.matrixUserId) ||
+          (room != null &&
+              (room.isE2EE != roomEncrypted ||
+                  !identical(room.client, owner) ||
+                  !shouldGetPreviewsInRoom(room))) ||
+          (roomEncrypted && !preferences.shouldAllowUrlPreviewInE2EEChat))
+        return false;
+      if (session != null &&
+          manager != null &&
+          !identical(manager, clientManager))
+        return false;
+      try {
+        if (capturedSdk?.userID != sdkAccount) return false;
+      } catch (_) {}
+      try {
+        if ((capturedSdk?.homeserver?.toString() ??
+                capturedSdk?.baseUri.toString() ??
+                '') !=
+            matrixOrigin)
+          return false;
+      } catch (_) {}
+      return true;
+    }
+
+    if (_supportOwner != null &&
+        (!identical(_supportOwner, owner) || _supportAccount != account)) {
+      serverSupportsUrlPreview = null;
+    }
+    _supportOwner = owner;
+    _supportAccount = account;
+    return _PreviewContext(
+      this,
+      registry,
+      registry?.selection(OptionalIntegration.urlPreview),
+      account,
+      '$matrixOrigin|${roomEncrypted ? 'encrypted' : 'clear'}',
+      session?.generation ?? 0,
+      storeGeneration,
+      consent,
+      roomEncrypted,
+      current,
+      null,
+      manager?.optionalPreviewCacheAccount(owner),
+    );
+  }
+
+  Future<T?> _withPreviewContext<T>(
+    Room? room,
+    Future<T?> Function() action, {
+    matrix.Client? sdk,
+    bool? encrypted,
+  }) async {
+    final entry = _captureContext(room, sdk: sdk, encrypted: encrypted);
+    if (!entry.ownerCurrent()) return null;
+    final selection = await entry.registry?.resolve(
+      OptionalIntegration.urlPreview,
+    );
+    if (!entry.ownerCurrent()) return null;
+    final context = entry.withSelection(selection);
+    if (!context.isCurrent) return null;
+    _lastContextKey = context.scope.key;
+    return runZoned(() async {
+      final result = await action();
+      return context.isCurrent ? result : null;
+    }, zoneValues: {_contextKey: context});
+  }
+
+  T? _withCachedContext<T>(Room room, T? Function() action) {
+    final context = _captureContext(room);
+    if (!context.isCurrent) return null;
+    _lastContextKey = context.scope.key;
+    return runZoned(action, zoneValues: {_contextKey: context});
+  }
+
   bool? serverSupportsUrlPreview;
-  DateTime? _intergalacticPreviewUnavailableAt;
-  DateTime? _firstIntergalacticPreviewTransientFailureAt;
-  int _intergalacticPreviewTransientFailures = 0;
-  String? _lastIntergalacticPreviewServiceStatus;
+  DateTime? get _intergalacticPreviewUnavailableAt =>
+      _serviceState.unavailableAt;
+  set _intergalacticPreviewUnavailableAt(DateTime? value) =>
+      _serviceState.unavailableAt = value;
+  DateTime? get _firstIntergalacticPreviewTransientFailureAt =>
+      _serviceState.firstFailureAt;
+  set _firstIntergalacticPreviewTransientFailureAt(DateTime? value) =>
+      _serviceState.firstFailureAt = value;
+  int get _intergalacticPreviewTransientFailures => _serviceState.failures;
+  set _intergalacticPreviewTransientFailures(int value) =>
+      _serviceState.failures = value;
+  String? get _lastIntergalacticPreviewServiceStatus =>
+      _serviceState.lastStatus;
+  set _lastIntergalacticPreviewServiceStatus(String? value) =>
+      _serviceState.lastStatus = value;
 
   @override
-  Future<UrlPreviewData?> getPreview(
+  Future<UrlPreviewData?> getPreview(Timeline timeline, TimelineEvent event) =>
+      event is! TimelineEventMessage ||
+          event.getLinks(timeline: timeline)?.isEmpty != false
+      ? Future.value()
+      : _withPreviewContext<UrlPreviewData>(
+          timeline.room,
+          () => _getPreviewOwned(timeline, event),
+        );
+
+  Future<UrlPreviewData?> _getPreviewOwned(
     Timeline timeline,
     TimelineEvent event,
   ) async {
@@ -182,6 +385,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     }
 
     var uri = await _normalizePreviewUri(originalUri);
+    if (!_isCurrent) return null;
 
     final cachedEventData = _getCachedPreviewForEvent(timeline, event, uri);
     if (cachedEventData != null) {
@@ -247,7 +451,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       return null;
     }
 
-    final existingRequest = _inFlight[uri.toString()];
+    final existingRequest = _inFlight[_cacheKey(uri)];
     if (existingRequest != null) {
       final data = await existingRequest;
       if (data != null) {
@@ -262,7 +466,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       originalUri,
       roomIsE2EE: room.isE2EE,
     );
-    _inFlight[uri.toString()] = request;
+    _inFlight[_cacheKey(uri)] = request;
 
     try {
       final data = await request;
@@ -271,12 +475,21 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       }
       return data;
     } finally {
-      _inFlight.remove(uri.toString());
+      _inFlight.remove(_cacheKey(uri));
     }
   }
 
   @override
-  UrlPreviewData? getCachedPreview(Timeline timeline, TimelineEvent event) {
+  UrlPreviewData? getCachedPreview(Timeline timeline, TimelineEvent event) =>
+      _withCachedContext(
+        timeline.room,
+        () => _getCachedPreviewOwned(timeline, event),
+      );
+
+  UrlPreviewData? _getCachedPreviewOwned(
+    Timeline timeline,
+    TimelineEvent event,
+  ) {
     if (event is! TimelineEventMessage) {
       return null;
     }
@@ -310,6 +523,21 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     Timeline timeline,
     TimelineEvent event,
     UrlPreviewData failedData,
+  ) {
+    if (!shouldGetPreviewsInRoom(timeline.room)) {
+      _logImageRefreshSkipped(failedData, 'previews_off_for_room');
+      return Future.value();
+    }
+    return _withPreviewContext<UrlPreviewData>(
+      timeline.room,
+      () => _refreshPreviewAfterImageFailureOwned(timeline, event, failedData),
+    );
+  }
+
+  Future<UrlPreviewData?> _refreshPreviewAfterImageFailureOwned(
+    Timeline timeline,
+    TimelineEvent event,
+    UrlPreviewData failedData,
   ) async {
     // Each of these returns used to be silent, and all three run BEFORE the
     // refresh line below - so a capture showing an image error and no refresh
@@ -332,15 +560,19 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     }
 
     final normalizedUri = await _normalizePreviewUri(originalUri);
-    _removeCachedPreviewForEventAliases(
-      timeline,
-      event,
-      originalUri,
-      normalizedUri,
-    );
-    _removeCachedPreviewForUri(originalUri);
-    _removeCachedPreviewForUri(normalizedUri);
-    await _removeDurableCacheBestEffort(normalizedUri, originalUri);
+    if (!_isCurrent) return null;
+    final cached = _getCachedPreviewForUri(normalizedUri);
+    if (cached != null && _isCachedReplacementImage(cached, failedData)) {
+      _cachePreviewForEventAliases(
+        timeline,
+        event,
+        originalUri,
+        normalizedUri,
+        cached,
+      );
+      return cached;
+    }
+    if (_isMissingImageRefreshCoolingDown(normalizedUri)) return null;
 
     final failedImageUri =
         failedData.imageUri ?? _imageUriForProvider(failedData.image);
@@ -358,9 +590,11 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       originalUri,
       roomIsE2EE: timeline.room.isE2EE,
       cacheInvalid: false,
+      failedImagePreview: failedData,
     );
 
-    if (data != null) {
+    if (!_isCurrent) return null;
+    if (data != null && _hasGenuineThumbnail(data)) {
       _cachePreviewForEventAliases(
         timeline,
         event,
@@ -368,9 +602,26 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
         normalizedUri,
         data,
       );
+      return data;
     }
 
-    return data;
+    _recordMissingImageRefreshFailure(normalizedUri, originalUri);
+    return null;
+  }
+
+  bool _hasGenuineThumbnail(UrlPreviewData preview) =>
+      preview.image != null && !preview.usesFallbackImage;
+
+  bool _isCachedReplacementImage(
+    UrlPreviewData candidate,
+    UrlPreviewData failed,
+  ) {
+    final failedUri = failed.imageUri ?? _imageUriForProvider(failed.image);
+    final candidateUri =
+        candidate.imageUri ?? _imageUriForProvider(candidate.image);
+    return _hasGenuineThumbnail(candidate) &&
+        candidate.image != failed.image &&
+        (failedUri == null || candidateUri != failedUri);
   }
 
   @override
@@ -388,6 +639,17 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
 
   @override
   bool shouldGetPreviewDataForTimelineEvent(
+    Timeline timeline,
+    TimelineEvent event,
+  ) => _context != null
+      ? _shouldGetPreviewDataForTimelineEventOwned(timeline, event)
+      : _withCachedContext<bool>(
+              timeline.room,
+              () => _shouldGetPreviewDataForTimelineEventOwned(timeline, event),
+            ) ??
+            false;
+
+  bool _shouldGetPreviewDataForTimelineEventOwned(
     Timeline timeline,
     TimelineEvent event,
   ) {
@@ -421,6 +683,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   }
 
   bool _canFetchPreviewForUri(Uri uri) {
+    if (!_isCurrent) return false;
     if (serverSupportsUrlPreview != false) {
       return true;
     }
@@ -433,6 +696,8 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   }
 
   bool _canAttemptIntergalacticPreviewService() {
+    if (_context?.serviceGone == true) return false;
+    if (!_isCurrent) return false;
     if (_isIntergalacticPreviewUnavailable()) {
       return false;
     }
@@ -441,11 +706,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       return true;
     }
 
-    if (BuildConfig.INTERGALACTIC_URL_PREVIEW_ENDPOINT.trim().isEmpty) {
-      return false;
-    }
-
-    return _canUseConfiguredIntergalacticPreviewService();
+    return _isCurrent && _context?.selection?.endpoint != null;
   }
 
   Future<String> getRequestPath() async {
@@ -457,7 +718,13 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   }
 
   @override
-  Future<UrlPreviewData?> getPreviewForUrl(Room room, Uri uri) async {
+  Future<UrlPreviewData?> getPreviewForUrl(Room room, Uri uri) =>
+      _withPreviewContext<UrlPreviewData>(
+        room,
+        () => _getPreviewForUrlOwned(room, uri),
+      );
+
+  Future<UrlPreviewData?> _getPreviewForUrlOwned(Room room, Uri uri) async {
     if (shouldGetPreviewsInRoom(room) == false) {
       return null;
     }
@@ -467,6 +734,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     }
 
     final normalizedUri = await _normalizePreviewUri(uri);
+    if (!_isCurrent) return null;
 
     final normalizedCachedData = _getCachedPreviewForUri(normalizedUri);
     if (normalizedCachedData != null) {
@@ -503,7 +771,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       return null;
     }
 
-    final cacheKey = normalizedUri.toString();
+    final cacheKey = _cacheKey(normalizedUri);
     final existingRequest = _inFlight[cacheKey];
     if (existingRequest != null) {
       return existingRequest;
@@ -547,6 +815,19 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     matrix.Client client,
     Uri url, {
     required bool roomIsE2EE,
+  }) => _context == null
+      ? _withPreviewContext<UrlPreviewData>(
+          null,
+          () => _buildDecoratedPreview(client, url, roomIsE2EE: roomIsE2EE),
+          sdk: client,
+          encrypted: roomIsE2EE,
+        )
+      : _buildDecoratedPreview(client, url, roomIsE2EE: roomIsE2EE);
+
+  Future<UrlPreviewData?> _buildDecoratedPreview(
+    matrix.Client client,
+    Uri url, {
+    required bool roomIsE2EE,
   }) async {
     final timer = Stopwatch()..start();
     final data = await _buildPreviewData(client, url, roomIsE2EE: roomIsE2EE);
@@ -565,6 +846,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     required bool roomIsE2EE,
     required Duration budget,
   }) async {
+    if (!_isCurrent) return null;
     if (data == null || data == UrlPreviewComponent.invalidPreviewData) {
       return data;
     }
@@ -603,13 +885,33 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     // preview with it, and then suppress the retry that would have fixed it.
     UrlPreviewSiteIcon? icon;
     try {
-      icon = await _siteIconFetcher(url).timeout(budget);
+      final context = _context;
+      var active = true;
+      bool allowed() =>
+          active &&
+          (context?.isCurrent ?? true) &&
+          preferences.shouldAllowDirectUrlPreviewFallback(
+            roomIsE2EE: roomIsE2EE,
+          );
+      try {
+        if (!allowed()) return null;
+        icon =
+            await (_siteIconFetcher?.call(url) ??
+                    UrlPreviewFallbackFetcher.fetchSiteIcon(
+                      url,
+                      isAllowed: allowed,
+                    ))
+                .timeout(budget);
+      } finally {
+        active = false;
+      }
     } on TimeoutException {
       icon = null;
     } catch (error, stackTrace) {
       Log.onError(error, stackTrace, content: 'URL preview site icon failed');
       icon = null;
     }
+    if (!_isCurrent) return null;
     if (icon == null) {
       return data;
     }
@@ -619,6 +921,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       imageUri: icon.uri,
       imageWidth: icon.width,
       imageHeight: icon.height,
+      usesFallbackImage: true,
     );
   }
 
@@ -637,10 +940,49 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     // FALLBACK, and only after the preferred path has already been given the
     // chance to answer.
     final configured = await fetchConfiguredPreviewResponse(client, url);
+    if (!_isCurrent) return null;
     final response = configured.response;
-    final rawServerData = response != null
+    var rawServerData = response != null
         ? buildPreviewFromResponse(client, url, response)
         : null;
+    if (configured.source == UrlPreviewBackend.intergalactic &&
+        response != null) {
+      final trustedImage = trustedOptionalPreviewImageUri(response);
+      if (trustedImage != null) {
+        // Protocol validation has already constrained this HTTPS URL to the
+        // selected Optional Services origin. This is not arbitrary page image
+        // metadata: fetching it contacts the service the account selected.
+        rawServerData =
+            (rawServerData ??
+                    UrlPreviewData(
+                      _previewUriFromResponse(response, url),
+                      siteName: inferUrlPreviewSource(url),
+                      imageWidth: _parseIntValue(
+                        _firstValue(response, [
+                          'og:image:width',
+                          'twitter:image:width',
+                          'image:width',
+                          'image_width',
+                          'imageWidth',
+                        ]),
+                      ),
+                      imageHeight: _parseIntValue(
+                        _firstValue(response, [
+                          'og:image:height',
+                          'twitter:image:height',
+                          'image:height',
+                          'image_height',
+                          'imageHeight',
+                        ]),
+                      ),
+                    ))
+                .copyWith(
+                  image: NetworkImage(trustedImage.toString()),
+                  imageUri: trustedImage,
+                  usesFallbackImage: false,
+                );
+      }
+    }
     final serverData = sanitizeUrlPreviewDataForUri(url, rawServerData);
 
     // Owner decisions B/C and S&C's ruling, 2026-09-09: a direct fetch is a
@@ -712,6 +1054,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
             imageUri: _imageUriForProvider(fallbackImage),
             imageWidth: rawServerData.imageWidth,
             imageHeight: rawServerData.imageHeight,
+            usesFallbackImage: fallbackImage != null,
             postingAccount: fallbackAccount,
             stats: null,
           );
@@ -749,7 +1092,9 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
 
   Future<({Map<String, Object?>? response, UrlPreviewBackend source})>
   fetchConfiguredPreviewResponse(matrix.Client client, Uri url) async {
+    if (!_isCurrent) return (response: null, source: UrlPreviewBackend.none);
     final intergalacticResponse = await fetchIntergalacticPreviewResponse(url);
+    if (!_isCurrent) return (response: null, source: UrlPreviewBackend.none);
     if (intergalacticResponse != null) {
       return (
         response: intergalacticResponse,
@@ -773,6 +1118,12 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   Future<Map<String, Object?>?> fetchIntergalacticPreviewResponse(
     Uri url,
   ) async {
+    if (_context?.serviceGone == true) return null;
+    if (!_isCurrent) return null;
+    // An injected backend follows the same explicit account choice as transport.
+    if (_context?.registry != null && _context?.selection?.endpoint == null) {
+      return null;
+    }
     final override = _intergalacticPreviewFetcher;
     if (override != null) {
       if (_isIntergalacticPreviewUnavailable()) {
@@ -792,94 +1143,67 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       }
     }
 
-    final endpoint = BuildConfig.INTERGALACTIC_URL_PREVIEW_ENDPOINT.trim();
-    if (endpoint.isEmpty) {
+    final context = _context;
+    if (context == null ||
+        !context.isCurrent ||
+        _isIntergalacticPreviewUnavailable())
       return null;
-    }
-
-    if (_isIntergalacticPreviewUnavailable()) {
-      _logIntergalacticPreviewServiceStatus(
-        'configured but temporarily unavailable',
-      );
-      return null;
-    }
-
-    final endpointUri = Uri.tryParse(endpoint);
-    if (endpointUri == null || !endpointUri.hasScheme) {
-      _logIntergalacticPreviewServiceStatus(
-        'configured but endpoint is invalid',
-      );
-      return null;
-    }
-
-    if (!_canUseConfiguredIntergalacticPreviewService()) {
-      _logIntergalacticPreviewServiceStatus(
-        'configured but blocked by homeserver scope',
-      );
-      return null;
-    }
-
-    _logIntergalacticPreviewServiceStatus('configured and homeserver-scoped');
-
-    final requestUri = endpointUri.replace(
-      queryParameters: {...endpointUri.queryParameters, 'url': url.toString()},
+    final selection = context.selection;
+    if (selection == null || selection.endpoint == null) return null;
+    int? status;
+    final response = await context.registry!.preview(
+      selection,
+      url,
+      isAllowed: () => context.isCurrent,
+      onStatus: (value) => status = value,
     );
-
-    try {
-      final response = await http
-          .get(requestUri)
-          .timeout(_previewRequestTimeout);
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        _logIntergalacticPreviewHttpStatus(url, response.statusCode);
-        if (shouldTemporarilyDisableIntergalacticPreviewServiceForStatus(
-          response.statusCode,
-        )) {
-          _markIntergalacticPreviewUnavailable();
-          _logIntergalacticPreviewServiceStatus(
-            'configured but temporarily unavailable',
-          );
-        }
-        return null;
-      }
-
-      final decoded = jsonDecode(response.body);
-      if (decoded is Map<String, dynamic>) {
-        _resetIntergalacticPreviewTransientFailures();
-        return Map<String, Object?>.from(decoded);
-      }
-
+    if ((status == 404 || status == 410) &&
+        context.ownerCurrent() &&
+        context.registry!.rejectedPreview(selection)) {
+      // Only the captured optional capability has gone away. Keep this
+      // operation's account/room/consent/deadline fences for Matrix fallback,
+      // but never reuse its retired service cache namespace or call it again.
+      context.markServiceGone();
+      return null;
+    }
+    if (!context.isCurrent) return null;
+    if (status != null && status != 200)
+      _logIntergalacticPreviewHttpStatus(url, status!);
+    if (response != null || status == 422) {
+      _resetIntergalacticPreviewTransientFailures();
+    } else if (status != null &&
+        shouldTemporarilyDisableIntergalacticPreviewServiceForStatus(status!)) {
+      _markIntergalacticPreviewUnavailable();
+    } else if (status != null) {
       _recordIntergalacticPreviewTransientFailure(
         url,
-        const FormatException('Preview service returned a non-object body.'),
+        const FormatException('Preview service unavailable.'),
       );
-    } catch (error) {
-      _recordIntergalacticPreviewTransientFailure(url, error);
     }
-
-    return null;
+    return response;
   }
 
   Future<Map<String, Object?>?> fetchPreviewResponse(
     matrix.Client client,
     Uri url,
   ) async {
+    if (!_isCurrent) return null;
     final override = _responseFetcher;
     if (override != null) {
-      return override(client, url);
+      final result = await override(client, url);
+      return _isCurrent ? result : null;
     }
 
     late Map<String, Object?> response;
     try {
+      final path = await getRequestPath();
+      if (!_isCurrent) return null;
       response = await client
-          .request(
-            matrix.RequestType.GET,
-            await getRequestPath(),
-            query: {"url": url.toString()},
-          )
+          .request(matrix.RequestType.GET, path, query: {"url": url.toString()})
           .timeout(_previewRequestTimeout);
     } catch (e) {
       if (e is MatrixException) {
-        if (e.error == MatrixError.M_UNRECOGNIZED) {
+        if (_isCurrent && e.error == MatrixError.M_UNRECOGNIZED) {
           serverSupportsUrlPreview = false;
         }
       }
@@ -894,6 +1218,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       return null;
     }
 
+    if (!_isCurrent) return null;
     serverSupportsUrlPreview = true;
     return response;
   }
@@ -904,19 +1229,42 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     Uri originalUri, {
     required bool roomIsE2EE,
     bool cacheInvalid = true,
+    bool recoveringImage = false,
   }) async {
     UrlPreviewData? data;
 
     try {
-      data = await buildPreviewData(
-        mxClient,
-        normalizedUri,
-        roomIsE2EE: roomIsE2EE,
+      if (!_isCurrent) return null;
+      final context = _context!;
+      data = await runZoned(
+        () => buildPreviewData(mxClient, normalizedUri, roomIsE2EE: roomIsE2EE),
+        zoneValues: {
+          _contextKey: context.withDeadline(
+            optionalServiceElapsed() + _buildDeadline,
+          ),
+        },
       ).timeout(_buildDeadline, onTimeout: () => null);
     } catch (_) {
       return null;
     }
 
+    if (!_isCurrent) return null;
+    if (recoveringImage) {
+      // Keep the existing card readable while recovery runs. An unavailable
+      // thumbnail or a decorative provider icon cannot replace its metadata.
+      // A fresh provider result can have new bytes at the previous URL.
+      if (data == null || !_hasGenuineThumbnail(data)) {
+        return null;
+      }
+    } else {
+      final cached = _getCachedPreviewForUri(normalizedUri);
+      if (cached != null &&
+          cached.image != null &&
+          !cached.usesFallbackImage &&
+          (data == null || data.image == null || data.usesFallbackImage)) {
+        return cached;
+      }
+    }
     if (data != null) {
       _cachePreviewForUri(normalizedUri, data);
       _cachePreviewForUri(originalUri, data);
@@ -943,30 +1291,10 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     UrlPreviewData data,
   ) async {
     try {
-      await _durableCache.put(normalizedUri, data);
+      await _durableCache.put(normalizedUri, data, scope: _context!.scope);
     } catch (error) {
       Log.d(
         'Durable URL preview cache write failed for host '
-        '${_safePreviewHost(normalizedUri)} from original host '
-        '${_safePreviewHost(originalUri)}: ${error.runtimeType}',
-        category: LogCategory.media,
-        source: 'url-preview',
-      );
-    }
-  }
-
-  Future<void> _removeDurableCacheBestEffort(
-    Uri normalizedUri,
-    Uri originalUri,
-  ) async {
-    try {
-      await _durableCache.remove(normalizedUri);
-      if (originalUri != normalizedUri) {
-        await _durableCache.remove(originalUri);
-      }
-    } catch (error) {
-      Log.d(
-        'Durable URL preview cache remove failed for host '
         '${_safePreviewHost(normalizedUri)} from original host '
         '${_safePreviewHost(originalUri)}: ${error.runtimeType}',
         category: LogCategory.media,
@@ -979,11 +1307,33 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     Uri url, {
     Duration timeout = _previewRequestTimeout,
   }) async {
+    if (!_isCurrent) return null;
     try {
-      final directPreview = _directFetcher(
-        url,
-      ).then<UrlPreviewData?>((preview) => preview);
-      return await directPreview.timeout(timeout, onTimeout: () => null);
+      final context = _context;
+      var active = true;
+      bool allowed() =>
+          active &&
+          (context?.isCurrent ?? true) &&
+          preferences.shouldAllowDirectUrlPreviewFallback(
+            roomIsE2EE: context?.encrypted ?? false,
+          );
+      try {
+        if (!allowed()) return null;
+        final directPreview =
+            (_directFetcher?.call(url) ??
+                    UrlPreviewFallbackFetcher.fetchPreview(
+                      url,
+                      isAllowed: allowed,
+                    ))
+                .then<UrlPreviewData?>((value) => value);
+        final result = await directPreview.timeout(
+          timeout,
+          onTimeout: () => null,
+        );
+        return allowed() ? result : null;
+      } finally {
+        active = false;
+      }
     } catch (error) {
       Log.d(
         'Optional direct URL preview fallback failed for host '
@@ -1000,12 +1350,29 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     Timeline timeline, {
     int limit = 8,
     int concurrency = 2,
+  }) async {
+    if (limit <= 0 || timeline.events.isEmpty) return;
+    await _withPreviewContext<Null>(timeline.room, () async {
+      await _warmTimelinePreviewsOwned(
+        timeline,
+        limit: limit,
+        concurrency: concurrency,
+      );
+      return null;
+    });
+  }
+
+  Future<void> _warmTimelinePreviewsOwned(
+    Timeline timeline, {
+    int limit = 8,
+    int concurrency = 2,
   }) {
     if (!shouldGetPreviewsInRoom(timeline.room)) {
       return Future.value();
     }
 
-    final key = "${timeline.room.identifier}|${identityHashCode(timeline)}";
+    final key =
+        "${_context!.scope.key}|${timeline.room.identifier}|${identityHashCode(timeline)}";
     final generation = (_timelineWarmupGenerations[key] ?? 0) + 1;
     _timelineWarmupGenerations[key] = generation;
 
@@ -1037,6 +1404,11 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       limit: limit,
       concurrency: concurrency,
     ).whenComplete(() {
+      if (!_isCurrent) {
+        _timelineWarmups.remove(key);
+        _timelineWarmupGenerations.remove(key);
+        return;
+      }
       final latestGeneration = _timelineWarmupGenerations[key];
       if (latestGeneration != null && latestGeneration != generation) {
         _timelineWarmups[key] = _runTimelineWarmup(
@@ -1085,11 +1457,12 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       }
 
       final normalizedUri = await _normalizePreviewUri(uri);
+      if (!_isCurrent) return;
       if (_getCachedPreviewForEvent(timeline, event, normalizedUri) != null) {
         continue;
       }
 
-      final cacheKey = normalizedUri.toString();
+      final cacheKey = _cacheKey(normalizedUri);
       if (!seenUrls.add(cacheKey)) {
         continue;
       }
@@ -1151,7 +1524,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
 
     var nextIndex = 0;
     Future<void> worker() async {
-      while (nextIndex < candidates.length) {
+      while (_isCurrent && nextIndex < candidates.length) {
         final candidate = candidates[nextIndex++];
         await _fetchPreviewForWarmup(timeline, candidate);
       }
@@ -1168,7 +1541,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     _UrlPreviewWarmupCandidate candidate,
   ) async {
     final uri = candidate.normalizedUri;
-    final existingRequest = _inFlight[uri.toString()];
+    final existingRequest = _inFlight[_cacheKey(uri)];
     final data = existingRequest != null
         ? await existingRequest
         : await _startPreviewRequest(
@@ -1195,11 +1568,31 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     Uri originalUri, {
     required bool roomIsE2EE,
     bool cacheInvalid = true,
+    UrlPreviewData? failedImagePreview,
   }) async {
-    final cacheKey = normalizedUri.toString();
+    final cacheKey = _cacheKey(normalizedUri);
     final existingRequest = _inFlight[cacheKey];
     if (existingRequest != null) {
-      return existingRequest;
+      if (failedImagePreview == null ||
+          _imageRecoveryInFlight.contains(cacheKey)) {
+        return existingRequest;
+      }
+      // An ordinary refresh can return its previous cache value. Only a
+      // distinct cached thumbnail can satisfy recovery through that path.
+      final existing = await existingRequest;
+      if (!_isCurrent) return null;
+      if (existing != null &&
+          _isCachedReplacementImage(existing, failedImagePreview)) {
+        return existing;
+      }
+      return _startPreviewRequest(
+        mxClient,
+        normalizedUri,
+        originalUri,
+        roomIsE2EE: roomIsE2EE,
+        cacheInvalid: cacheInvalid,
+        failedImagePreview: failedImagePreview,
+      );
     }
 
     final request = _fetchAndCachePreview(
@@ -1208,12 +1601,15 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       originalUri,
       roomIsE2EE: roomIsE2EE,
       cacheInvalid: cacheInvalid,
+      recoveringImage: failedImagePreview != null,
     );
     _inFlight[cacheKey] = request;
+    if (failedImagePreview != null) _imageRecoveryInFlight.add(cacheKey);
     try {
       return await request;
     } finally {
       _inFlight.remove(cacheKey);
+      _imageRecoveryInFlight.remove(cacheKey);
     }
   }
 
@@ -1223,8 +1619,12 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     required Uri originalUri,
     required bool roomIsE2EE,
   }) async {
-    final hit = await _durableCache.get(normalizedUri, mxClient);
-    if (hit == null) {
+    final hit = await _durableCache.get(
+      normalizedUri,
+      mxClient,
+      scope: _context!.scope,
+    );
+    if (!_isCurrent || hit == null) {
       return null;
     }
 
@@ -1302,7 +1702,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     Uri originalUri,
     UrlPreviewData cachedData,
   ) async {
-    final cacheKey = normalizedUri.toString();
+    final cacheKey = _cacheKey(normalizedUri);
     final existingRequest = _inFlight[cacheKey];
     if (existingRequest != null) {
       return existingRequest;
@@ -1330,6 +1730,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       normalizedUri,
       await _fetchDirectPreview(normalizedUri),
     );
+    if (!_isCurrent) return null;
     if (directData == null) {
       _cacheMissingImageRefreshFailure(normalizedUri, originalUri, cachedData);
       return null;
@@ -1408,18 +1809,20 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   }
 
   void _recordMissingImageRefreshFailure(Uri normalizedUri, Uri originalUri) {
+    if (!_isCurrent) return;
     final now = _now();
-    _missingImageRefreshFailureTimestamps[normalizedUri.toString()] = now;
-    _missingImageRefreshFailureTimestamps[originalUri.toString()] = now;
+    _missingImageRefreshFailureTimestamps[_cacheKey(normalizedUri)] = now;
+    _missingImageRefreshFailureTimestamps[_cacheKey(originalUri)] = now;
   }
 
   void _clearMissingImageRefreshFailure(Uri normalizedUri, Uri originalUri) {
-    _missingImageRefreshFailureTimestamps.remove(normalizedUri.toString());
-    _missingImageRefreshFailureTimestamps.remove(originalUri.toString());
+    if (!_isCurrent) return;
+    _missingImageRefreshFailureTimestamps.remove(_cacheKey(normalizedUri));
+    _missingImageRefreshFailureTimestamps.remove(_cacheKey(originalUri));
   }
 
   bool _isMissingImageRefreshCoolingDown(Uri uri) {
-    final key = uri.toString();
+    final key = _cacheKey(uri);
     final failedAt = _missingImageRefreshFailureTimestamps[key];
     if (failedAt == null) {
       return false;
@@ -1439,7 +1842,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     Uri originalUri, {
     required bool roomIsE2EE,
   }) {
-    if (_inFlight.containsKey(normalizedUri.toString())) {
+    if (_inFlight.containsKey(_cacheKey(normalizedUri))) {
       return;
     }
 
@@ -1454,7 +1857,8 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   }
 
   UrlPreviewData? _getCachedPreviewForUri(Uri uri) {
-    final localCacheKey = uri.toString();
+    if (_context?.scope.isCurrent == false) return null;
+    final localCacheKey = _cacheKey(uri);
     final localCacheData = cache[localCacheKey];
     if (localCacheData != null) {
       if (_isExpiredInvalidPreview(
@@ -1495,16 +1899,6 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     return longLivedCacheData;
   }
 
-  void _removeCachedPreviewForUri(Uri uri) {
-    cache.remove(uri.toString());
-    _missingImageRefreshFailureTimestamps.remove(uri.toString());
-
-    final longLivedCacheKey = _longLivedCacheKey(uri);
-    _longLivedCache.remove(longLivedCacheKey);
-    _longLivedInvalidCacheTimestamps.remove(longLivedCacheKey);
-    _invalidCacheTimestamps.remove(uri.toString());
-  }
-
   bool _isExpiredInvalidPreview(UrlPreviewData data, DateTime? addedAt) {
     if (data != UrlPreviewComponent.invalidPreviewData) {
       return false;
@@ -1523,7 +1917,8 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   }
 
   void _cachePreviewForUri(Uri uri, UrlPreviewData data) {
-    final localCacheKey = uri.toString();
+    if (_context?.scope.isCurrent == false) return;
+    final localCacheKey = _cacheKey(uri);
     cache[localCacheKey] = data;
     final cacheKey = _longLivedCacheKey(uri);
     _longLivedCache.remove(cacheKey);
@@ -1538,6 +1933,12 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
       _invalidCacheTimestamps.remove(localCacheKey);
     }
 
+    while (cache.length > _maxLongLivedCacheEntries) {
+      final oldest = cache.keys.first;
+      cache.remove(oldest);
+      _invalidCacheTimestamps.remove(oldest);
+      _missingImageRefreshFailureTimestamps.remove(oldest);
+    }
     while (_longLivedCache.length > _maxLongLivedCacheEntries) {
       final oldestKey = _longLivedCache.keys.first;
       _longLivedCache.remove(oldestKey);
@@ -1550,6 +1951,7 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     TimelineEvent event,
     Uri uri,
   ) {
+    if (_context?.scope.isCurrent == false) return null;
     final localCacheKey = _eventCacheKey(timeline, event, uri);
     final localCacheData = _eventCache[localCacheKey];
     if (localCacheData != null) {
@@ -1605,36 +2007,13 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     }
   }
 
-  void _removeCachedPreviewForEventAliases(
-    Timeline timeline,
-    TimelineEvent event,
-    Uri originalUri,
-    Uri normalizedUri,
-  ) {
-    _removeCachedPreviewForEvent(timeline, event, normalizedUri);
-    if (originalUri != normalizedUri) {
-      _removeCachedPreviewForEvent(timeline, event, originalUri);
-    }
-  }
-
-  void _removeCachedPreviewForEvent(
-    Timeline timeline,
-    TimelineEvent event,
-    Uri uri,
-  ) {
-    final cacheKey = _eventCacheKey(timeline, event, uri);
-    _eventCache.remove(cacheKey);
-    _invalidEventCacheTimestamps.remove(cacheKey);
-    _longLivedEventCache.remove(cacheKey);
-    _longLivedInvalidEventCacheTimestamps.remove(cacheKey);
-  }
-
   void _cachePreviewForEvent(
     Timeline timeline,
     TimelineEvent event,
     Uri uri,
     UrlPreviewData data,
   ) {
+    if (_context?.scope.isCurrent == false) return;
     final localCacheKey = _eventCacheKey(timeline, event, uri);
     _eventCache[localCacheKey] = data;
     _longLivedEventCache.remove(localCacheKey);
@@ -1658,10 +2037,10 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
     }
   }
 
-  String _longLivedCacheKey(Uri uri) => "${client.identifier}|$uri";
+  String _longLivedCacheKey(Uri uri) => _cacheKey(uri);
 
   String _eventCacheKey(Timeline timeline, TimelineEvent event, Uri uri) {
-    return "${client.identifier}|${timeline.room.identifier}|"
+    return "${_context!.scope.key}|${timeline.room.identifier}|"
         "${event.eventId}|${uri.toString()}";
   }
 
@@ -1730,11 +2109,13 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
   }
 
   void _markIntergalacticPreviewUnavailable() {
+    if (!_isCurrent) return;
     _intergalacticPreviewUnavailableAt = _now();
     _resetIntergalacticPreviewTransientFailures();
   }
 
   void _resetIntergalacticPreviewTransientFailures() {
+    if (!_isCurrent) return;
     _firstIntergalacticPreviewTransientFailureAt = null;
     _intergalacticPreviewTransientFailures = 0;
   }
@@ -1765,74 +2146,6 @@ class MatrixUrlPreviewComponent implements UrlPreviewComponent<MatrixClient> {
         statusCode == 429 ||
         statusCode == 501 ||
         statusCode >= 500;
-  }
-
-  bool _canUseConfiguredIntergalacticPreviewService() {
-    final matrixClient = client.getMatrixClient();
-    return canUseIntergalacticPreviewServiceForIdentity(
-      homeserver: matrixClient.homeserver,
-      baseUri: matrixClient.baseUri,
-      userId: matrixClient.userID,
-    );
-  }
-
-  @visibleForTesting
-  static bool canUseIntergalacticPreviewServiceForIdentity({
-    Uri? homeserver,
-    Uri? baseUri,
-    String? userId,
-    String allowedHomeservers =
-        BuildConfig.INTERGALACTIC_URL_PREVIEW_ALLOWED_HOMESERVERS,
-  }) {
-    final allowedHosts = _allowedIntergalacticPreviewHosts(allowedHomeservers);
-    if (allowedHosts.isEmpty) {
-      return false;
-    }
-
-    return _isAllowedIntergalacticPreviewHost(homeserver?.host, allowedHosts) ||
-        _isAllowedIntergalacticPreviewHost(baseUri?.host, allowedHosts) ||
-        _isAllowedIntergalacticPreviewUserId(userId, allowedHosts);
-  }
-
-  static Set<String> _allowedIntergalacticPreviewHosts(
-    String allowedHomeservers,
-  ) {
-    return allowedHomeservers
-        .split(',')
-        .map((host) => host.trim().toLowerCase())
-        .where((host) => host.isNotEmpty)
-        .toSet();
-  }
-
-  static bool _isAllowedIntergalacticPreviewHost(
-    String? host,
-    Set<String> allowedHosts,
-  ) {
-    if (host == null || host.isEmpty) {
-      return false;
-    }
-
-    return allowedHosts.contains(host.toLowerCase());
-  }
-
-  static bool _isAllowedIntergalacticPreviewUserId(
-    String? userId,
-    Set<String> allowedHosts,
-  ) {
-    if (userId == null || userId.isEmpty) {
-      return false;
-    }
-
-    final separatorIndex = userId.indexOf(':');
-    if (separatorIndex == -1 || separatorIndex == userId.length - 1) {
-      return false;
-    }
-
-    final serverName = userId.substring(separatorIndex + 1).toLowerCase();
-    final parsed = Uri.tryParse('https://$serverName');
-    final host = parsed?.host.toLowerCase();
-    return _isAllowedIntergalacticPreviewHost(host, allowedHosts) ||
-        allowedHosts.contains(serverName);
   }
 
   void _logImageRefreshSkipped(UrlPreviewData failedData, String reason) {
@@ -2246,4 +2559,98 @@ class _UrlPreviewWarmupCandidate {
   final TimelineEvent event;
   final Uri originalUri;
   final Uri normalizedUri;
+}
+
+class _PreviewServiceState {
+  DateTime? unavailableAt;
+  DateTime? firstFailureAt;
+  int failures = 0;
+  String? lastStatus;
+}
+
+/// One immutable operation binding. A zone keeps the same binding in detached
+/// warm-up/refresh continuations; no mutable "current request" can rebind them.
+class _PreviewContext {
+  _PreviewContext(
+    this.component,
+    this.registry,
+    this.selection,
+    this.account,
+    this.matrixProvider,
+    this.sessionGeneration,
+    this.storeGeneration,
+    this.consentGeneration,
+    this.encrypted,
+    this.ownerCurrent, [
+    this.deadline,
+    this.cacheAccount,
+    _PreviewFallbackState? fallbackState,
+  ]) : _fallbackState = fallbackState ?? _PreviewFallbackState();
+  final MatrixUrlPreviewComponent component;
+  final HomeserverServiceRegistry? registry;
+  final OptionalServiceSelection? selection;
+  final String account;
+  final String matrixProvider;
+  final int sessionGeneration, storeGeneration, consentGeneration;
+  final bool encrypted;
+  final bool Function() ownerCurrent;
+  final Duration? deadline;
+  final UrlPreviewCacheAccount? cacheAccount;
+  final _PreviewFallbackState _fallbackState;
+  bool get serviceGone => _fallbackState.serviceGone;
+  void markServiceGone() => _fallbackState.serviceGone = true;
+  bool get isCurrent =>
+      ownerCurrent() &&
+      (serviceGone
+          ? selection != null && registry?.rejectedPreview(selection!) == true
+          : registry == null ||
+                selection != null && registry!.isCurrent(selection!)) &&
+      (deadline == null || optionalServiceElapsed() < deadline!);
+  late final scope = UrlPreviewCacheScope(
+    matrixUserId: account,
+    provider:
+        '$matrixProvider|${selection?.mode.name ?? 'matrix'}|${selection?.protocol ?? ''}|${selection?.endpoint ?? ''}|${selection?.capabilityGeneration ?? 0}',
+    sessionGeneration: sessionGeneration,
+    storeGeneration: storeGeneration,
+    providerGeneration: selection?.generation ?? 0,
+    consentGeneration: consentGeneration,
+    isCurrent: () => isCurrent && !serviceGone,
+    cacheAccount: cacheAccount,
+  );
+  late final serviceState = component._stateFor(scope.key);
+  _PreviewContext withSelection(OptionalServiceSelection? value) =>
+      _PreviewContext(
+        component,
+        registry,
+        value,
+        account,
+        matrixProvider,
+        sessionGeneration,
+        storeGeneration,
+        consentGeneration,
+        encrypted,
+        ownerCurrent,
+        deadline,
+        cacheAccount,
+        _fallbackState,
+      );
+  _PreviewContext withDeadline(Duration value) => _PreviewContext(
+    component,
+    registry,
+    selection,
+    account,
+    matrixProvider,
+    sessionGeneration,
+    storeGeneration,
+    consentGeneration,
+    encrypted,
+    ownerCurrent,
+    deadline != null && deadline! < value ? deadline : value,
+    cacheAccount,
+    _fallbackState,
+  );
+}
+
+class _PreviewFallbackState {
+  bool serviceGone = false;
 }

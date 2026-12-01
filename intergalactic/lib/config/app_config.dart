@@ -7,6 +7,15 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 
+/// The authority of the account database root selected for this launch.
+/// Only [appGroup] is readable by the iOS notification extension.
+enum DriftDatabaseAuthority { appGroup, appPrivate, devProfile, web }
+
+typedef ResolvedDriftDatabaseLocation = ({
+  String root,
+  DriftDatabaseAuthority authority,
+});
+
 class AppConfig {
   static const String _devProfileDirEnvironment =
       "INTERGALACTIC_DEV_PROFILE_DIR";
@@ -94,19 +103,29 @@ class AppConfig {
   /// [getDatabasePath], so without this check `INTERGALACTIC_DEV_PROFILE_DIR`
   /// would silently stop isolating profiles on iOS. The result for a
   /// redirected profile is byte-identical to the previous delegation.
-  static Future<String> getDriftDatabasePath() async {
+  static Future<ResolvedDriftDatabaseLocation>
+  resolveDriftDatabaseLocation() async {
     if (BuildConfig.WEB) {
-      return "commet";
+      return (root: "commet", authority: DriftDatabaseAuthority.web);
     }
     final devProfileRoot = await _devProfileRoot();
     if (devProfileRoot != null) {
-      return join(devProfileRoot, "db", "account", "drift");
+      return (
+        root: join(devProfileRoot, "db", "account", "drift"),
+        authority: DriftDatabaseAuthority.devProfile,
+      );
     }
     final appGroupRoot = DriftDatabaseLocation.appGroupDriftRoot;
     if (appGroupRoot != null) {
-      return appGroupRoot;
+      return (root: appGroupRoot, authority: DriftDatabaseAuthority.appGroup);
     }
-    final dir = await getDatabasePath();
-    return join(dir, "account", "drift");
+    final dir = await getApplicationSupportDirectory();
+    return (
+      root: join(dir.path, "db", "account", "drift"),
+      authority: DriftDatabaseAuthority.appPrivate,
+    );
   }
+
+  static Future<String> getDriftDatabasePath() async =>
+      (await resolveDriftDatabaseLocation()).root;
 }

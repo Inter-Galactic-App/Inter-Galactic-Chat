@@ -20,6 +20,7 @@ import 'package:intergalactic/client/matrix/components/voip_room/matrix_voip_roo
 import 'package:intergalactic/client/matrix/database/matrix_database.dart';
 import 'package:intergalactic/client/matrix/extensions/matrix_client_extensions.dart';
 import 'package:intergalactic/client/matrix/matrix_e2ee_diagnostics.dart';
+import 'package:intergalactic/client/matrix/matrix_identity_incarnation.dart';
 import 'package:intergalactic/client/matrix/matrix_native_implementations.dart';
 import 'package:intergalactic/client/matrix/matrix_room_notification_snooze.dart';
 import 'package:intergalactic/client/matrix/matrix_room_preview.dart';
@@ -177,6 +178,7 @@ class MatrixClient extends Client {
       return;
     }
     await _matrixClient.abortSync();
+    _matrixClient.suspendIsolatedInboundLogin();
   }
 
   /// B5. Restarts the sync loop once every released database is established.
@@ -185,9 +187,14 @@ class MatrixClient extends Client {
   /// first query, loudly and by design. The trigger calls this only after
   /// `reestablish()` reported `established` for every database it released.
   void resumeSyncAfterDatabaseRelease() {
-    if (_isClosed || !_persistentSyncEnabled) {
+    if (_isClosed) {
       return;
     }
+    if (!_matrixClient.resumeIsolatedInboundLogin()) {
+      Log.w('Managed inbound writer unavailable after database resume');
+      return;
+    }
+    if (!_persistentSyncEnabled) return;
     _matrixClient.backgroundSync = true;
   }
 
@@ -1051,8 +1058,10 @@ class MatrixClient extends Client {
   bool isLoggedIn() => _matrixClient.isLogged();
 
   matrix.Client _createMatrixClient(String name, matrix.DatabaseApi database) {
-    var client = matrix.Client(
+    var client = MatrixIdentityClient(
       name,
+      onRevokeManagedWrite: () =>
+          revokeManagedDatabaseCommitAuthority(database),
       verificationMethods: {
         KeyVerificationMethod.emoji,
         KeyVerificationMethod.numbers,
@@ -1133,6 +1142,11 @@ class MatrixClient extends Client {
   matrix.Client getMatrixClient() {
     return _matrixClient;
   }
+
+  /// Local SDK incarnation only; it is not an authentication assertion.
+  Object? get sdkIdentityIncarnation => _matrixClient is MatrixIdentityClient
+      ? (_matrixClient as MatrixIdentityClient).identityIncarnation
+      : null;
 
   MatrixE2eeTrustStatus get e2eeTrustStatus =>
       _e2eeDiagnostics.buildTrustStatus();
@@ -2367,6 +2381,10 @@ class MatrixClient extends Client {
 
   @override
   Future<void> close() async {
+    if (_matrixClient case final MatrixIdentityClient managed) {
+      managed.revokeIdentity();
+      managed.revokeIsolatedInboundLogin();
+    }
     // Calls first, while the client can still send their hang-ups and clear
     // their memberships - before the flag, the subscriptions and the SDK
     // client they depend on go. One bound covers all of them together, so a

@@ -1,0 +1,3426 @@
+--- a/sdk/example/main.dart
++++ b/sdk/example/main.dart
+@@ -10,12 +10,13 @@
+   // Build the database
+   final dbDirectory = await getApplicationSupportDirectory();
+ 
++  const clientName = 'Matrix Example Chat';
+   final client = Client(
+-    'Matrix Example Chat',
++    clientName,
+     database: await MatrixSdkDatabase.init(
+-      c.name,
++      clientName,
+       database:
+-          await sqlite.openDatabase(directory.toString() + '/database.sqlite'),
++          await sqlite.openDatabase('${dbDirectory.path}/database.sqlite'),
+     ),
+   );
+ 
+@@ -236,7 +237,6 @@
+ class _RoomPageState extends State<RoomPage> {
+   late final Future<Timeline> _timelineFuture;
+   final GlobalKey<AnimatedListState> _listKey = GlobalKey<AnimatedListState>();
+-  int _count = 0;
+ 
+   @override
+   void initState() {
+@@ -246,10 +246,8 @@
+     }, onInsert: (i) {
+       print('on insert! $i');
+       _listKey.currentState?.insertItem(i);
+-      _count++;
+     }, onRemove: (i) {
+       print('On remove $i');
+-      _count--;
+       _listKey.currentState?.removeItem(i, (_, __) => const ListTile());
+     }, onUpdate: () {
+       print('On update');
+@@ -283,7 +281,6 @@
+                       child: CircularProgressIndicator.adaptive(),
+                     );
+                   }
+-                  _count = timeline.events.length;
+                   return Column(
+                     children: [
+                       Center(
+--- a/sdk/lib/encryption/encryption.dart
++++ b/sdk/lib/encryption/encryption.dart
+@@ -187,6 +187,15 @@
+         content.ciphertextMegolm == null) {
+       return event;
+     }
++    final isolated = keyManager.usesIsolatedInboundSessions;
++    final isolatedSession = content.sessionId;
++    if (isolated &&
++        (isolatedSession == null ||
++            !keyManager.hasIsolatedInboundSession(
++                event.room.id, isolatedSession))) {
++      // Synchronous consumers keep their encrypted event during the fence.
++      return event;
++    }
+     Map<String, dynamic> decryptedPayload;
+     var canRequestSession = false;
+     try {
+@@ -198,49 +207,61 @@
+         throw DecryptException(DecryptException.unknownSession);
+       }
+ 
+-      final inboundGroupSession =
+-          keyManager.getInboundGroupSession(event.room.id, sessionId);
+-      if (!(inboundGroupSession?.isValid ?? false)) {
++      if (isolated) {
++        final plaintext = keyManager.decryptIsolatedInbound(
++          event.room.id,
++          sessionId,
++          content.ciphertextMegolm!,
++          '${event.eventId}|${event.originServerTs.millisecondsSinceEpoch}',
++        );
++        if (plaintext == null) return event;
++        decryptedPayload = json.decode(plaintext);
++      } else {
++        final inboundGroupSession =
++            keyManager.getInboundGroupSession(event.room.id, sessionId);
++        if (!(inboundGroupSession?.isValid ?? false)) {
++          canRequestSession = true;
++          throw DecryptException(DecryptException.unknownSession);
++        }
++
++        // decrypt errors here may mean we have a bad session key - others might have a better one
+         canRequestSession = true;
+-        throw DecryptException(DecryptException.unknownSession);
+-      }
+-
+-      // decrypt errors here may mean we have a bad session key - others might have a better one
+-      canRequestSession = true;
+-
+-      final decryptResult = inboundGroupSession!.inboundGroupSession!
+-          .decrypt(content.ciphertextMegolm!);
+-      canRequestSession = false;
+-
+-      // we can't have the key be an int, else json-serializing will fail, thus we need it to be a string
+-      final messageIndexKey = 'key-${decryptResult.messageIndex}';
+-      final messageIndexValue =
+-          '${event.eventId}|${event.originServerTs.millisecondsSinceEpoch}';
+-      final haveIndex =
+-          inboundGroupSession.indexes.containsKey(messageIndexKey);
+-      if (haveIndex &&
+-          inboundGroupSession.indexes[messageIndexKey] != messageIndexValue) {
+-        Logs().e('[Decrypt] Could not decrypt due to a corrupted session.');
+-        throw DecryptException(DecryptException.channelCorrupted);
+-      }
+-
+-      inboundGroupSession.indexes[messageIndexKey] = messageIndexValue;
+-      if (!haveIndex) {
+-        // now we persist the udpated indexes into the database.
+-        // the entry should always exist. In the case it doesn't, the following
+-        // line *could* throw an error. As that is a future, though, and we call
+-        // it un-awaited here, nothing happens, which is exactly the result we want
+-        client.database
+-            // ignore: discarded_futures
+-            .updateInboundGroupSessionIndexes(
+-              json.encode(inboundGroupSession.indexes),
+-              event.room.id,
+-              sessionId,
+-            )
+-            // ignore: discarded_futures
+-            .onError((e, _) => Logs().e('Ignoring error for updating indexes'));
+-      }
+-      decryptedPayload = json.decode(decryptResult.plaintext);
++
++        final decryptResult = inboundGroupSession!.inboundGroupSession!
++            .decrypt(content.ciphertextMegolm!);
++        canRequestSession = false;
++
++        // we can't have the key be an int, else json-serializing will fail, thus we need it to be a string
++        final messageIndexKey = 'key-${decryptResult.messageIndex}';
++        final messageIndexValue =
++            '${event.eventId}|${event.originServerTs.millisecondsSinceEpoch}';
++        final haveIndex =
++            inboundGroupSession.indexes.containsKey(messageIndexKey);
++        if (haveIndex &&
++            inboundGroupSession.indexes[messageIndexKey] != messageIndexValue) {
++          Logs().e('[Decrypt] Could not decrypt due to a corrupted session.');
++          throw DecryptException(DecryptException.channelCorrupted);
++        }
++
++        inboundGroupSession.indexes[messageIndexKey] = messageIndexValue;
++        if (!haveIndex) {
++          // now we persist the udpated indexes into the database.
++          // the entry should always exist. In the case it doesn't, the following
++          // line *could* throw an error. As that is a future, though, and we call
++          // it un-awaited here, nothing happens, which is exactly the result we want
++          client.database
++              // ignore: discarded_futures
++              .updateInboundGroupSessionIndexes(
++                json.encode(inboundGroupSession.indexes),
++                event.room.id,
++                sessionId,
++              )
++              // ignore: discarded_futures
++              .onError(
++                  (e, _) => Logs().e('Ignoring error for updating indexes'));
++        }
++        decryptedPayload = json.decode(decryptResult.plaintext);
++      }
+     } catch (exception) {
+       Logs().d('Could not decrypt event', exception);
+       // alright, if this was actually by our own outbound group session, we might as well clear it
+@@ -306,6 +327,10 @@
+       }
+       final content = event.parsedRoomEncryptedContent;
+       final sessionId = content.sessionId;
++      if (keyManager.usesIsolatedInboundSessions &&
++          keyManager.isolatedInboundBusy) {
++        return event;
++      }
+       if (sessionId != null &&
+           !(keyManager
+                   .getInboundGroupSession(
+--- a/sdk/lib/encryption/key_manager.dart
++++ b/sdk/lib/encryption/key_manager.dart
+@@ -27,11 +27,35 @@
+ import 'package:matrix/encryption/utils/outbound_group_session.dart';
+ import 'package:matrix/encryption/utils/pickle_key.dart';
+ import 'package:matrix/encryption/utils/session_key.dart';
++import 'package:matrix/encryption/utils/managed_inbound_session_persistence.dart';
+ import 'package:matrix/encryption/utils/stored_inbound_group_session.dart';
+ import 'package:matrix/matrix.dart';
+ import 'package:matrix/src/utils/run_in_root.dart';
+ 
+ const megolmKey = EventTypes.MegolmBackup;
++
++class _IsolatedInboundEntry {
++  _IsolatedInboundEntry(this.session, this.durable);
++  final SessionKey session;
++  final bool durable;
++}
++
++Object? _freezeJson(Object? value, [int depth = 0]) {
++  if (depth > 32) throw StateError('Isolated session metadata too deep');
++  if (value == null || value is String || value is bool || value is num)
++    return value;
++  if (value is List) {
++    return List<Object?>.unmodifiable(
++        value.map((item) => _freezeJson(item, depth + 1)));
++  }
++  if (value is Map<String, dynamic>) {
++    return Map<String, dynamic>.unmodifiable({
++      for (final entry in value.entries)
++        entry.key: _freezeJson(entry.value, depth + 1),
++    });
++  }
++  throw StateError('Unsupported isolated session metadata');
++}
+ 
+ class KeyManager {
+   final Encryption encryption;
+@@ -40,6 +64,11 @@
+   final outgoingShareRequests = <String, KeyManagerKeyShareRequest>{};
+   final incomingShareRequests = <String, KeyManagerKeyShareRequest>{};
+   final _inboundGroupSessions = <String, Map<String, SessionKey>>{};
++  final _isolatedSessions = <(String, String), _IsolatedInboundEntry>{};
++  String? _isolatedAccount;
++  Object? _boundLoginLifetime;
++  IsolatedInboundSessionPersistence? _boundIsolatedGeneration;
++  final _isolatedOwner = Object();
+   final _outboundGroupSessions = <String, OutboundGroupSession>{};
+   final Set<String> _loadedOutboundGroupSessions = <String>{};
+   final Set<String> _requestedSessionIds = <String>{};
+@@ -87,7 +116,292 @@
+ 
+   /// clear all cached inbound group sessions. useful for testing
+   void clearInboundGroupSessions() {
++    if (isolatedInboundBusy) throw StateError('Isolated inbound session busy');
++    _isolatedSessions.clear();
+     _inboundGroupSessions.clear();
++  }
++
++  IsolatedInboundSessionPersistence? get _isolatedPersistence {
++    final bound = _boundIsolatedGeneration;
++    if (bound != null) return bound;
++    final database = client.database;
++    return database is IsolatedInboundSessionPersistence &&
++            (database as IsolatedInboundSessionPersistence)
++                .isolatedInboundSessions
++        ? database as IsolatedInboundSessionPersistence
++        : null;
++  }
++
++  bool get usesIsolatedInboundSessions => _isolatedPersistence != null;
++
++  /// Called only after the old physical writer has settled and a new one is bound.
++  void resumeIsolatedInboundGeneration(
++      IsolatedInboundSessionPersistence database, Object oldLifetime) {
++    if (_boundIsolatedGeneration != null &&
++        (!identical(_boundIsolatedGeneration, database) ||
++            !identical(_boundLoginLifetime, oldLifetime))) {
++      throw StateError('Foreign isolated inbound resume');
++    }
++    _isolatedSessions.clear();
++    _boundIsolatedGeneration = null;
++    _boundLoginLifetime = null;
++    _isolatedAccount = null;
++  }
++
++  bool get isolatedInboundBusy {
++    final database = _isolatedPersistence;
++    if (database == null) return false;
++    _ownsIsolatedGeneration(database);
++    return database.inboundTransactionBusy;
++  }
++
++  void _invalidateIsolatedGeneration(
++      IsolatedInboundSessionPersistence database) {
++    database.invalidateInboundGeneration();
++    _isolatedSessions.clear();
++  }
++
++  bool _ownsIsolatedGeneration(IsolatedInboundSessionPersistence database) {
++    final user = client.userID;
++    final loginLifetime = database.inboundUsesLoginLifetime
++        ? client.isolatedInboundLoginLifetime
++        : null;
++    final loggedIn = user != null &&
++        client.isLogged() &&
++        (!database.inboundUsesLoginLifetime || loginLifetime != null);
++    final currentDatabase = identical(client.database, database);
++    final bound = _boundIsolatedGeneration;
++    if (bound != null) {
++      // Never bind this key manager again after observing session loss.
++      if (!identical(bound, database) ||
++          !currentDatabase ||
++          !loggedIn ||
++          user != _isolatedAccount ||
++          !identical(loginLifetime, _boundLoginLifetime)) {
++        _invalidateIsolatedGeneration(bound);
++        return false;
++      }
++      if (!bound.inboundGenerationUsable) {
++        _isolatedSessions.clear();
++        return false;
++      }
++      return true;
++    }
++    if (!currentDatabase ||
++        !loggedIn ||
++        !database.inboundGenerationUsable ||
++        !database.bindInboundOwner(_isolatedOwner)) {
++      return false;
++    }
++    _boundIsolatedGeneration = database;
++    _boundLoginLifetime = loginLifetime;
++    _isolatedAccount = user;
++    return true;
++  }
++
++  SessionKey? _isolatedReadySession(String roomId, String sessionId) {
++    final database = _isolatedPersistence;
++    if (database == null ||
++        !_ownsIsolatedGeneration(database) ||
++        database.inboundTransactionBusy) return null;
++    final entry = _isolatedSessions[(roomId, sessionId)];
++    return entry?.durable == true ? entry!.session : null;
++  }
++
++  bool hasIsolatedInboundSession(String roomId, String sessionId) =>
++      _isolatedReadySession(roomId, sessionId) != null;
++
++  Future<void> _setIsolatedInboundSession(
++    IsolatedInboundSessionPersistence database,
++    String roomId,
++    String sessionId,
++    String senderKey,
++    Map<String, dynamic> content, {
++    required bool forwarded,
++    required Map<String, String>? senderClaimedKeys,
++    required bool uploaded,
++    required Map<String, Map<String, int>>? allowedAtIndex,
++  }) async {
++    if (!_ownsIsolatedGeneration(database)) {
++      throw StateError('Isolated inbound generation unavailable');
++    }
++    if (content['algorithm'] != AlgorithmTypes.megolmV1AesSha2) return;
++    final identity = (roomId, sessionId);
++    final previous = _isolatedSessions[identity];
++    final native = forwarded
++        ? vod.InboundGroupSession.import(content['session_key'])
++        : vod.InboundGroupSession(content['session_key']);
++    if (native.sessionId != sessionId) {
++      throw StateError('Isolated inbound session identity mismatch');
++    }
++    final old = previous?.session;
++    if (old != null && old.senderKey != senderKey) {
++      throw StateError('Isolated inbound sender identity mismatch');
++    }
++
++    final detachedContent = _freezeJson(content) as Map<String, dynamic>;
++    final claimed = Map<String, String>.of(senderClaimedKeys ?? {});
++    if (!claimed.containsKey('ed25519')) {
++      final signingKey =
++          client.getUserDeviceKeysByCurve25519Key(senderKey)?.ed25519Key;
++      if (signingKey != null) claimed['ed25519'] = signingKey;
++    }
++    final incoming = SessionKey(
++      content: detachedContent,
++      inboundGroupSession: native,
++      key: _isolatedAccount!,
++      roomId: roomId,
++      sessionId: sessionId,
++      senderKey: senderKey,
++      senderClaimedKeys: claimed,
++      allowedAtIndex: {
++        for (final grant
++            in (allowedAtIndex ?? <String, Map<String, int>>{}).entries)
++          grant.key: Map<String, int>.of(grant.value),
++      },
++    );
++    final oldIndex = old?.inboundGroupSession?.firstKnownIndex;
++    final newIndex = native.firstKnownIndex;
++    final retainOld = old != null &&
++        oldIndex != null &&
++        (oldIndex < newIndex ||
++            (oldIndex == newIndex &&
++                old.forwardingCurve25519KeyChain.length <=
++                    incoming.forwardingCurve25519KeyChain.length));
++    final selected = retainOld ? old : incoming;
++    final candidate = _snapshotIsolated(selected, uploaded: uploaded);
++    final writeLifetime = _boundLoginLifetime;
++    await database.stageInboundSession(
++      _isolatedOwner,
++      candidate,
++      duplicate: retainOld,
++      ownsGeneration: () =>
++          identical(writeLifetime, client.isolatedInboundLoginLifetime) &&
++          _ownsIsolatedGeneration(database),
++      onSettled: (stored) {
++        if (!identical(writeLifetime, client.isolatedInboundLoginLifetime) ||
++            !_ownsIsolatedGeneration(database)) return;
++        if (stored == null) {
++          if (previous?.durable != true) {
++            _isolatedSessions[identity] =
++                _IsolatedInboundEntry(selected, false);
++          }
++          return;
++        }
++        final committed = database.inboundUsesLoginLifetime
++            ? _decodeOwnedDurableRow(stored)
++            : SessionKey.fromDb(stored, _isolatedAccount!);
++        if (committed.inboundGroupSession?.sessionId != sessionId ||
++            committed.roomId != roomId ||
++            committed.senderKey != senderKey) {
++          database.invalidateInboundGeneration();
++          _isolatedSessions.clear();
++          throw StateError('Isolated inbound durable identity mismatch');
++        }
++        _isolatedSessions[identity] = _IsolatedInboundEntry(committed, true);
++        client.retryIsolatedPendingDecryption(roomId, sessionId, writeLifetime);
++      },
++    );
++  }
++
++  StoredInboundGroupSession _snapshotIsolated(SessionKey session,
++          {bool uploaded = false}) =>
++      StoredInboundGroupSession(
++        roomId: session.roomId,
++        sessionId: session.sessionId,
++        pickle: session.inboundGroupSession!
++            .toPickleEncrypted(session.key.toPickleKey()),
++        content: json.encode(session.content),
++        indexes: json.encode(session.indexes),
++        allowedAtIndex: json.encode(session.allowedAtIndex),
++        senderKey: session.senderKey,
++        senderClaimedKeys: json.encode(session.senderClaimedKeys),
++        uploaded: uploaded,
++      );
++
++  SessionKey _decodeOwnedDurableRow(StoredInboundGroupSession row) {
++    // The legacy SessionKey decoder tolerates malformed metadata. Recovery
++    // must never silently turn dropped replay entries into an empty map.
++    final content = json.decode(row.content);
++    final indexes = json.decode(row.indexes);
++    final grants = json.decode(row.allowedAtIndex);
++    final claims = json.decode(row.senderClaimedKeys);
++    if (content is! Map<String, dynamic> ||
++        content['algorithm'] != AlgorithmTypes.megolmV1AesSha2 ||
++        content['session_key'] is! String ||
++        indexes is! Map<String, dynamic> ||
++        indexes.entries.any((e) =>
++            !RegExp(r'^key-[0-9]+$').hasMatch(e.key) || e.value is! String) ||
++        grants is! Map<String, dynamic> ||
++        grants.values.any((devices) =>
++            devices is! Map<String, dynamic> ||
++            devices.values.any((index) => index is! int || index < 0)) ||
++        claims is! Map<String, dynamic> ||
++        claims.values.any((key) => key is! String)) {
++      throw StateError('Malformed isolated durable session metadata');
++    }
++    return SessionKey.fromDb(row, _isolatedAccount!);
++  }
++
++  SessionKey _detachedIsolated(SessionKey owned) {
++    final view = SessionKey.fromDb(_snapshotIsolated(owned), owned.key);
++    view.content = _freezeJson(view.content) as Map<String, dynamic>;
++    view.indexes = Map<String, String>.unmodifiable(view.indexes);
++    view.allowedAtIndex = Map<String, Map<String, int>>.unmodifiable({
++      for (final grant in view.allowedAtIndex.entries)
++        grant.key: Map<String, int>.unmodifiable(grant.value),
++    });
++    view.senderClaimedKeys =
++        Map<String, String>.unmodifiable(view.senderClaimedKeys);
++    return view;
++  }
++
++  /// A new replay index must settle before any plaintext can be returned.
++  String? decryptIsolatedInbound(
++    String roomId,
++    String sessionId,
++    String ciphertext,
++    String eventIdentity,
++  ) {
++    final database = _isolatedPersistence!;
++    final session = _isolatedReadySession(roomId, sessionId);
++    if (session == null)
++      throw StateError('Isolated inbound session unavailable');
++    final result = session.inboundGroupSession!.decrypt(ciphertext);
++    final index = 'key-${result.messageIndex}';
++    final prior = session.indexes[index];
++    if (prior != null && prior != eventIdentity) {
++      throw DecryptException(DecryptException.channelCorrupted);
++    }
++    if (prior == null) {
++      final indexes = {...session.indexes, index: eventIdentity};
++      final writeLifetime = _boundLoginLifetime;
++      unawaited(database
++          .persistOwnedReplayIndexes(
++        _isolatedOwner,
++        roomId,
++        sessionId,
++        json.encode(indexes),
++        ownsGeneration: () =>
++            identical(writeLifetime, client.isolatedInboundLoginLifetime) &&
++            _ownsIsolatedGeneration(database),
++        onCommitted: () {
++          if (identical(writeLifetime, client.isolatedInboundLoginLifetime) &&
++              _ownsIsolatedGeneration(database)) {
++            session.indexes = indexes;
++            client.retryIsolatedPendingDecryption(
++                roomId, sessionId, writeLifetime);
++          }
++        },
++      )
++          .catchError((Object _, StackTrace __) {
++        if (identical(writeLifetime, client.isolatedInboundLoginLifetime)) {
++          _invalidateIsolatedGeneration(database);
++        }
++      }));
++      return null;
++    }
++    return result.plaintext;
+   }
+ 
+   Future<void> setInboundGroupSession(
+@@ -100,6 +414,20 @@
+     bool uploaded = false,
+     Map<String, Map<String, int>>? allowedAtIndex,
+   }) async {
++    final isolated = _isolatedPersistence;
++    if (isolated != null) {
++      return _setIsolatedInboundSession(
++        isolated,
++        roomId,
++        sessionId,
++        senderKey,
++        content,
++        forwarded: forwarded,
++        senderClaimedKeys: senderClaimedKeys,
++        uploaded: uploaded,
++        allowedAtIndex: allowedAtIndex,
++      );
++    }
+     final senderClaimedKeys_ = senderClaimedKeys ?? <String, String>{};
+     final allowedAtIndex_ = allowedAtIndex ?? <String, Map<String, int>>{};
+     final userId = client.userID;
+@@ -222,6 +550,10 @@
+   }
+ 
+   SessionKey? getInboundGroupSession(String roomId, String sessionId) {
++    if (usesIsolatedInboundSessions) {
++      final owned = _isolatedReadySession(roomId, sessionId);
++      return owned == null ? null : _detachedIsolated(owned);
++    }
+     final sess = _inboundGroupSessions[roomId]?[sessionId];
+     if (sess != null) {
+       if (sess.sessionId != sessionId && sess.sessionId.isNotEmpty) {
+@@ -240,6 +572,7 @@
+     bool tryOnlineBackup = true,
+     bool onlineKeyBackupOnly = true,
+   }) {
++    if (usesIsolatedInboundSessions) return;
+     final room = client.getRoomById(roomId);
+     final requestIdent = '$roomId|$sessionId';
+     if (room != null &&
+@@ -265,6 +598,40 @@
+     String roomId,
+     String sessionId,
+   ) async {
++    final isolated = _isolatedPersistence;
++    if (isolated != null) {
++      if (!_ownsIsolatedGeneration(isolated) ||
++          isolated.inboundTransactionBusy) {
++        return null;
++      }
++      final cached = _isolatedReadySession(roomId, sessionId);
++      if (cached != null) return _detachedIsolated(cached);
++      final epoch = isolated.inboundEpoch;
++      final persisted =
++          await client.database.getInboundGroupSession(roomId, sessionId);
++      if (!_ownsIsolatedGeneration(isolated) ||
++          persisted == null ||
++          isolated.inboundTransactionBusy ||
++          isolated.inboundEpoch != epoch) {
++        return null;
++      }
++      final SessionKey owned;
++      try {
++        owned = isolated.inboundUsesLoginLifetime
++            ? _decodeOwnedDurableRow(persisted)
++            : SessionKey.fromDb(persisted, _isolatedAccount!);
++        if (owned.inboundGroupSession?.sessionId != sessionId ||
++            owned.roomId != roomId) {
++          throw StateError('Recovered isolated identity mismatch');
++        }
++      } catch (_) {
++        _invalidateIsolatedGeneration(isolated);
++        return null;
++      }
++      _isolatedSessions[(roomId, sessionId)] =
++          _IsolatedInboundEntry(owned, true);
++      return _detachedIsolated(owned);
++    }
+     final sess = _inboundGroupSessions[roomId]?[sessionId];
+     if (sess != null) {
+       if (sess.sessionId != sessionId && sess.sessionId.isNotEmpty) {
+--- /dev/null
++++ b/sdk/lib/encryption/utils/managed_inbound_session_persistence.dart
+@@ -0,0 +1,42 @@
++import 'package:matrix/encryption/utils/stored_inbound_group_session.dart';
++
++/// Implemented by an adapter that owns a fenced physical writer generation.
++abstract interface class IsolatedInboundSessionPersistence {
++  bool get isolatedInboundSessions;
++  bool get inboundUsesLoginLifetime;
++  Object get inboundPhysicalGeneration;
++  bool acceptsIsolatedLogin(String user, String device, Uri server);
++  Future<bool> prepareIsolatedLoginWriter(Object owner);
++  bool resumeIsolatedLoginWriter(
++      Object owner, String user, String device, Uri server);
++  bool bindIsolatedLoginWriter(Object owner);
++  Future<T> writeIsolatedLogin<T>(
++    Object owner,
++    bool Function() ownsTransition,
++    Future<T> Function() write,
++  );
++  Future<void> clearIsolatedLogin(Object owner, bool Function() ownsTransition);
++  bool get inboundGenerationUsable;
++  bool get inboundTransactionBusy;
++  int get inboundEpoch;
++  bool bindInboundOwner(Object owner);
++
++  /// A null outcome means the outer transaction or local savepoint rolled back.
++  /// An unknown outcome invalidates the generation before notifying callers.
++  Future<void> stageInboundSession(
++      Object owner, StoredInboundGroupSession candidate,
++      {required bool duplicate,
++      required bool Function() ownsGeneration,
++      required void Function(StoredInboundGroupSession?) onSettled});
++
++  Future<void> persistOwnedReplayIndexes(
++    Object owner,
++    String roomId,
++    String sessionId,
++    String indexes, {
++    required bool Function() ownsGeneration,
++    required void Function() onCommitted,
++  });
++
++  void invalidateInboundGeneration();
++}
+--- a/sdk/lib/src/client.dart
++++ b/sdk/lib/src/client.dart
+@@ -29,6 +29,7 @@
+ import 'package:vodozemac/vodozemac.dart' as vod;
+ 
+ import 'package:matrix/encryption.dart';
++import 'package:matrix/encryption/utils/managed_inbound_session_persistence.dart';
+ import 'package:matrix/matrix.dart';
+ import 'package:matrix/matrix_api_lite/generated/fixed_model.dart';
+ import 'package:matrix/msc_extensions/msc_unpublished_custom_refresh_token_lifetime/msc_unpublished_custom_refresh_token_lifetime.dart';
+@@ -56,6 +57,10 @@
+ /// Represents a Matrix client to communicate with a
+ /// [Matrix](https://matrix.org) homeserver and is the entry point for this
+ /// SDK.
++final class _StaleIsolatedLogin implements Exception {
++  const _StaleIsolatedLogin();
++}
++
+ class Client extends MatrixApi {
+   int? _id;
+ 
+@@ -71,10 +76,183 @@
+ 
+   DatabaseApi get database => _database;
+ 
++  Object _isolatedAuthTransition = Object();
++  final _isolatedAuthWriter = Object();
++  Object? _isolatedRefreshAttempt;
++  Object? _isolatedLogoutAllDispatch;
++
++  @override
++  Uri? get baseUri => super.baseUri;
++
++  @override
++  set baseUri(Uri? value) {
++    if (value != super.baseUri && _managedInbound != null)
++      _retireIsolatedLogin();
++    super.baseUri = value;
++  }
++
++  @override
++  String? get bearerToken => super.bearerToken;
++
++  @override
++  set bearerToken(String? value) {
++    if (value != super.bearerToken && _managedInbound != null)
++      _retireIsolatedLogin();
++    super.bearerToken = value;
++  }
++
++  ({
++    Object token,
++    IsolatedInboundSessionPersistence database,
++    Object executor,
++    String user,
++    String device,
++    Uri server
++  })? _isolatedLifetime;
++  ({
++    Object token,
++    IsolatedInboundSessionPersistence database,
++    Object executor,
++    String user,
++    String device,
++    Uri server
++  })? _suspendedIsolatedLifetime;
++
++  IsolatedInboundSessionPersistence? get _managedInbound {
++    final db = _database;
++    return db is IsolatedInboundSessionPersistence &&
++            (db as IsolatedInboundSessionPersistence).inboundUsesLoginLifetime
++        ? db as IsolatedInboundSessionPersistence
++        : null;
++  }
++
++  void _setInitHomeserver(Uri? value, {required bool managed}) {
++    if (managed) {
++      super.baseUri = value;
++    } else {
++      homeserver = value;
++    }
++  }
++
++  void _setInitToken(String? value, {required bool managed}) {
++    if (managed) {
++      super.bearerToken = value;
++    } else {
++      accessToken = value;
++    }
++  }
++
++  Object? get isolatedInboundLoginLifetime {
++    final lifetime = _isolatedLifetime;
++    if (lifetime == null) return null;
++    if (_disposed ||
++        !identical(_database, lifetime.database) ||
++        !identical(
++            lifetime.executor, lifetime.database.inboundPhysicalGeneration) ||
++        !lifetime.database.inboundGenerationUsable ||
++        !isLogged() ||
++        userID != lifetime.user ||
++        deviceID != lifetime.device ||
++        homeserver != lifetime.server) {
++      _retireIsolatedLogin();
++      return null;
++    }
++    return lifetime.token;
++  }
++
++  /// Revoke managed writer authority at the app's synchronous close entry.
++  void revokeIsolatedInboundLogin() {
++    if (_managedInbound != null) _retireIsolatedLogin();
++  }
++
++  /// Begin a deliberate database release after sync has stopped.
++  void suspendIsolatedInboundLogin() {
++    final lifetime = _isolatedLifetime;
++    if (lifetime == null || isolatedInboundLoginLifetime == null) return;
++    _retireIsolatedLogin();
++    _suspendedIsolatedLifetime = lifetime;
++  }
++
++  /// Resume only the same live login after its physical writer is re-established.
++  bool resumeIsolatedInboundLogin() {
++    final suspended = _suspendedIsolatedLifetime;
++    _suspendedIsolatedLifetime = null;
++    if (suspended == null)
++      return _managedInbound == null || isolatedInboundLoginLifetime != null;
++    final database = suspended.database;
++    if (_disposed ||
++        !identical(_database, database) ||
++        !isLogged() ||
++        userID != suspended.user ||
++        deviceID != suspended.device ||
++        homeserver != suspended.server) return false;
++    try {
++      if (!database.resumeIsolatedLoginWriter(_isolatedAuthWriter,
++          suspended.user, suspended.device, suspended.server)) return false;
++      _encryption?.keyManager
++          .resumeIsolatedInboundGeneration(database, suspended.token);
++    } catch (_) {
++      _retireIsolatedLogin();
++      database.invalidateInboundGeneration();
++      return false;
++    }
++    _isolatedLifetime = (
++      token: Object(),
++      database: database,
++      executor: database.inboundPhysicalGeneration,
++      user: suspended.user,
++      device: suspended.device,
++      server: suspended.server
++    );
++    return true;
++  }
++
++  void _retireIsolatedLogin() {
++    _suspendedIsolatedLifetime = null;
++    _isolatedAuthTransition = Object();
++    _isolatedRefreshAttempt = null;
++    final lifetime = _isolatedLifetime;
++    _isolatedLifetime = null;
++    lifetime?.database.invalidateInboundGeneration();
++  }
++
++  bool _sameIsolatedTransition(
++          Object ticket, IsolatedInboundSessionPersistence db) =>
++      !_disposed &&
++      identical(_isolatedAuthTransition, ticket) &&
++      identical(_database, db);
++
++  void _checkIsolatedTransition(
++      Object ticket, IsolatedInboundSessionPersistence? db) {
++    if (db != null &&
++        (!_sameIsolatedTransition(ticket, db) || !db.inboundGenerationUsable)) {
++      throw const _StaleIsolatedLogin();
++    }
++  }
++
++  Future<T> _writeIsolatedLogin<T>(Object ticket,
++      IsolatedInboundSessionPersistence? db, Future<T> Function() write,
++      {bool Function()? ownsLogin}) {
++    _checkIsolatedTransition(ticket, db);
++    if (db == null) return write();
++    if (!db.bindIsolatedLoginWriter(_isolatedAuthWriter)) {
++      throw const _StaleIsolatedLogin();
++    }
++    return db.writeIsolatedLogin(
++      _isolatedAuthWriter,
++      () =>
++          _sameIsolatedTransition(ticket, db) &&
++          db.inboundGenerationUsable &&
++          (ownsLogin?.call() ?? true),
++      write,
++    );
++  }
++
+   set database(DatabaseApi db) {
+     if (isLogged()) {
+       throw Exception('You can not switch the database while being logged in!');
+     }
++    _retireIsolatedLogin();
+     _database = db;
+   }
+ 
+@@ -274,7 +452,25 @@
+   }) async {
+     // ignore: deprecated_member_use_from_same_package
+     customRefreshTokenLifetime ??= this.customRefreshTokenLifetime;
++    final managed = _managedInbound;
++    final ticket = _isolatedAuthTransition;
++    final lifetime = isolatedInboundLoginLifetime;
++    if (managed != null &&
++        (lifetime == null || managed.inboundTransactionBusy)) {
++      throw const _StaleIsolatedLogin();
++    }
++    final attempt = Object();
++    if (managed != null) _isolatedRefreshAttempt = attempt;
++    bool ownsRefresh() =>
++        identical(attempt, _isolatedRefreshAttempt) &&
++        identical(lifetime, isolatedInboundLoginLifetime);
++    void checkRefresh() {
++      _checkIsolatedTransition(ticket, managed);
++      if (managed != null && !ownsRefresh()) throw const _StaleIsolatedLogin();
++    }
++
+     final storedClient = await database.getClient(clientName);
++    checkRefresh();
+     final refreshToken = storedClient?.tryGet<String>('refresh_token');
+     final oidcClientId = storedClient?.tryGet<String>('oidc_client_id');
+     if (refreshToken == null) {
+@@ -287,6 +483,8 @@
+       throw Exception('Cannot refresh access token when not logged in');
+     }
+ 
++    if (managed != null && oidcClientId != null)
++      throw const _StaleIsolatedLogin();
+     final tokenResponse = switch (oidcClientId) {
+       // We do not use Matrix Native OIDC so we use the legacy /refresh endpoint:
+       null => await refreshWithCustomRefreshTokenLifetime(
+@@ -306,24 +504,34 @@
+         await oidcRefresh(oidcClientId, refreshToken),
+     };
+ 
+-    accessToken = tokenResponse.accessToken;
++    checkRefresh();
++    if (managed == null) accessToken = tokenResponse.accessToken;
+     final expiresInMs = tokenResponse.expiresIn;
+     final tokenExpiresAt = expiresInMs == null
+         ? null
+         : DateTime.now().add(Duration(milliseconds: expiresInMs));
+-    _accessTokenExpiresAt = tokenExpiresAt;
+-    await database.updateClient(
+-      homeserverUrl,
+-      tokenResponse.accessToken,
+-      tokenExpiresAt,
+-      tokenResponse.refreshToken,
+-      userId,
+-      deviceId,
+-      deviceName,
+-      prevBatch,
+-      encryption?.pickledOlmAccount,
+-      oidcClientId,
+-    );
++    if (managed == null) _accessTokenExpiresAt = tokenExpiresAt;
++    await _writeIsolatedLogin(
++        ticket,
++        managed,
++        () => database.updateClient(
++              homeserverUrl,
++              tokenResponse.accessToken,
++              tokenExpiresAt,
++              tokenResponse.refreshToken,
++              userId,
++              deviceId,
++              deviceName,
++              prevBatch,
++              encryption?.pickledOlmAccount,
++              oidcClientId,
++            ),
++        ownsLogin: ownsRefresh);
++    if (managed != null) {
++      checkRefresh();
++      super.bearerToken = tokenResponse.accessToken;
++      _accessTokenExpiresAt = tokenExpiresAt;
++    }
+   }
+ 
+   /// The required name for this client.
+@@ -705,6 +913,9 @@
+     @Deprecated('Deprecated in favour of identifier.') String? address,
+     void Function(InitState)? onInitStateChanged,
+   }) async {
++    final managed = _managedInbound;
++    final ticket = _isolatedAuthTransition;
++    _checkIsolatedTransition(ticket, managed);
+     if (homeserver == null) {
+       final domain = identifier is AuthenticationUserIdentifier
+           ? identifier.user.domain
+@@ -715,6 +926,7 @@
+         throw Exception('No homeserver specified!');
+       }
+     }
++    _checkIsolatedTransition(ticket, managed);
+     final response = await super.login(
+       type,
+       identifier: identifier,
+@@ -731,6 +943,8 @@
+       refreshToken: refreshToken ?? onSoftLogout != null,
+     );
+ 
++    _checkIsolatedTransition(ticket, managed);
++
+     // Connect if there is an access token in the response.
+     final accessToken = response.accessToken;
+     final deviceId_ = response.deviceId;
+@@ -776,6 +990,8 @@
+   /// including all persistent data from the store.
+   @override
+   Future<void> logout() async {
++    final managed = _managedInbound;
++    if (managed != null) return _logoutIsolated(managed, all: false);
+     try {
+       // Upload keys to make sure all are cached on the next login.
+       await encryption?.keyManager.uploadInboundGroupSessions();
+@@ -798,12 +1014,60 @@
+     }
+   }
+ 
++  Future<void> _logoutIsolated(
++    IsolatedInboundSessionPersistence managed, {
++    required bool all,
++  }) async {
++    if (_isolatedLogoutAllDispatch != null) throw const _StaleIsolatedLogin();
++    final db = _database;
++    final token = accessToken;
++    final server = homeserver;
++    final user = userID;
++    final device = deviceID;
++    _retireIsolatedLogin();
++    final ticket = _isolatedAuthTransition;
++    bool ownsLogout() =>
++        _sameIsolatedTransition(ticket, managed) &&
++        accessToken == token &&
++        homeserver == server &&
++        userID == user &&
++        deviceID == device;
++    try {
++      if (token == null || server == null) throw const _StaleIsolatedLogin();
++      final stored = await db.getClient(clientName);
++      if (!ownsLogout()) {
++        throw const _StaleIsolatedLogin();
++      }
++      final oidcClientId = stored?.tryGet<String>('oidc_client_id');
++      // The Matrix API captures its request URI and bearer before awaiting.
++      if (all) {
++        if (oidcClientId != null) throw const _StaleIsolatedLogin();
++        _isolatedLogoutAllDispatch = ticket;
++        try {
++          await super.logoutAll();
++        } finally {
++          _isolatedLogoutAllDispatch = null;
++        }
++      } else {
++        if (oidcClientId == null) {
++          await super.logout();
++        } else {
++          await revokeOidcToken(oidcClientId, token, 'access_token');
++        }
++      }
++    } finally {
++      if (ownsLogout()) await _clearIsolatedLogin(managed);
++    }
++  }
++
+   /// Sends a logout command to the homeserver and clears all local data,
+   /// including all persistent data from the store.
+   /// Notice: This endpoint does **not** work with Matrix Native OIDC and will
+   /// be removed once Matrix < 2.0 becomes deprecated.
+   @override
+   Future<void> logoutAll() async {
++    final managed = _managedInbound;
++    if (managed != null) return _logoutIsolated(managed, all: true);
+     // Upload keys to make sure all are cached on the next login.
+     await encryption?.keyManager.uploadInboundGroupSessions();
+ 
+@@ -2077,6 +2341,27 @@
+         '[init()] has been called multiple times!',
+       );
+     }
++    final managed = _managedInbound;
++    if (managed != null &&
++        (_isolatedLogoutAllDispatch != null ||
++            onLoginStateChanged.value == LoginState.loggedIn ||
++            onLoginStateChanged.value == LoginState.softLoggedOut)) {
++      throw const _StaleIsolatedLogin();
++    }
++    _retireIsolatedLogin();
++    final ticket = _isolatedAuthTransition;
++    if (managed != null && !_sameIsolatedTransition(ticket, managed)) {
++      throw const _StaleIsolatedLogin();
++    }
++    if (managed != null &&
++        !await managed.prepareIsolatedLoginWriter(_isolatedAuthWriter)) {
++      throw const _StaleIsolatedLogin();
++    }
++    _checkIsolatedTransition(ticket, managed);
++    if (managed != null &&
++        !managed.bindIsolatedLoginWriter(_isolatedAuthWriter)) {
++      throw const _StaleIsolatedLogin();
++    }
+     _initLock = true;
+     String? olmAccount;
+     String? accessToken;
+@@ -2093,8 +2378,11 @@
+       _groupCallSessionId = randomAlpha(12);
+ 
+       final account = await database.getClient(clientName);
++      _checkIsolatedTransition(ticket, managed);
+       newRefreshToken ??= account?.tryGet<String>('refresh_token');
+       newOidcClientId ??= account?.tryGet<String>('oidc_client_id');
++      if (managed != null && newOidcClientId != null)
++        throw const _StaleIsolatedLogin();
+       // can have discovery_information so make sure it also has the proper
+       // account creds
+       if (account != null &&
+@@ -2102,8 +2390,10 @@
+           account['user_id'] != null &&
+           account['token'] != null) {
+         _id = account['client_id'];
+-        homeserver = Uri.parse(account['homeserver_url']);
+-        accessToken = this.accessToken = account['token'];
++        _setInitHomeserver(Uri.parse(account['homeserver_url']),
++            managed: managed != null);
++        accessToken = account['token'];
++        _setInitToken(accessToken, managed: managed != null);
+         final tokenExpiresAtMs =
+             int.tryParse(account.tryGet<String>('token_expires_at') ?? '');
+         _accessTokenExpiresAt = tokenExpiresAtMs == null
+@@ -2117,17 +2407,20 @@
+         olmAccount = account['olm_account'];
+       }
+       if (newToken != null) {
+-        accessToken = this.accessToken = newToken;
++        accessToken = newToken;
++        _setInitToken(accessToken, managed: managed != null);
+         _accessTokenExpiresAt = newTokenExpiresAt;
+-        homeserver = newHomeserver;
++        _setInitHomeserver(newHomeserver, managed: managed != null);
+         userID = _userID = newUserID;
+         _deviceID = newDeviceID;
+         _deviceName = newDeviceName;
+         olmAccount = newOlmAccount;
+       } else {
+-        accessToken = this.accessToken = newToken ?? accessToken;
++        accessToken = newToken ?? accessToken;
++        _setInitToken(accessToken, managed: managed != null);
+         _accessTokenExpiresAt = newTokenExpiresAt ?? accessTokenExpiresAt;
+-        homeserver = newHomeserver ?? homeserver;
++        _setInitHomeserver(newHomeserver ?? homeserver,
++            managed: managed != null);
+         userID = _userID = newUserID ?? userID;
+         _deviceID = newDeviceID ?? _deviceID;
+         _deviceName = newDeviceName ?? _deviceName;
+@@ -2158,12 +2451,13 @@
+ 
+       if (accessToken != null && (userID == null || deviceID == null)) {
+         final userInfo = await getTokenOwner();
++        _checkIsolatedTransition(ticket, managed);
+         _userID = userID = userInfo.userId;
+         _deviceID = userInfo.deviceId;
+       }
+ 
+       if (accessToken == null || homeserver == null || userID == null) {
+-        if (legacyDatabaseBuilder != null) {
++        if (managed == null && legacyDatabaseBuilder != null) {
+           await _migrateFromLegacyDatabase(
+             onInitStateChanged: onInitStateChanged,
+             onMigration: onMigration,
+@@ -2175,6 +2469,7 @@
+         }
+         // we aren't logged in
+         await encryption?.dispose();
++        _checkIsolatedTransition(ticket, managed);
+         _encryption = null;
+         onLoginStateChanged.add(LoginState.loggedOut);
+         Logs().i('User is not logged in.');
+@@ -2183,7 +2478,13 @@
+         return;
+       }
+ 
++      if (managed != null &&
++          (deviceID == null ||
++              !managed.acceptsIsolatedLogin(userID, deviceID!, homeserver!))) {
++        throw const _StaleIsolatedLogin();
++      }
+       await encryption?.dispose();
++      _checkIsolatedTransition(ticket, managed);
+       if (vod.isInitialized()) {
+         try {
+           _encryption = Encryption(client: this);
+@@ -2194,44 +2495,76 @@
+         }
+       }
+       onInitStateChanged?.call(InitState.settingUpEncryption);
++      _checkIsolatedTransition(ticket, managed);
+       await encryption?.init(olmAccount);
+-
++      _checkIsolatedTransition(ticket, managed);
++      if (managed != null && (encryption == null || deviceID == null)) {
++        throw const _StaleIsolatedLogin();
++      }
++
++      final initialAccessToken = accessToken;
++      final initialUser = userID;
++      final initialDevice = _deviceID;
++      final initialHomeserver = homeserver;
++      bool ownsLogin() =>
++          this.accessToken == initialAccessToken &&
++          this.userID == initialUser &&
++          deviceID == initialDevice &&
++          homeserver == initialHomeserver;
+       if (id != null) {
+-        await database.updateClient(
+-          homeserver.toString(),
+-          accessToken,
+-          accessTokenExpiresAt,
+-          newRefreshToken,
+-          userID,
+-          _deviceID,
+-          _deviceName,
+-          prevBatch,
+-          encryption?.pickledOlmAccount,
+-          newOidcClientId,
+-        );
++        await _writeIsolatedLogin(
++            ticket,
++            managed,
++            () => database.updateClient(
++                  homeserver.toString(),
++                  initialAccessToken,
++                  accessTokenExpiresAt,
++                  newRefreshToken,
++                  initialUser,
++                  _deviceID,
++                  _deviceName,
++                  prevBatch,
++                  encryption?.pickledOlmAccount,
++                  newOidcClientId,
++                ),
++            ownsLogin: ownsLogin);
+       } else {
+-        _id = await database.insertClient(
+-          clientName,
+-          homeserver.toString(),
+-          accessToken,
+-          accessTokenExpiresAt,
+-          newRefreshToken,
+-          userID,
+-          _deviceID,
+-          _deviceName,
+-          prevBatch,
+-          encryption?.pickledOlmAccount,
+-          newOidcClientId,
+-        );
+-      }
+-      userDeviceKeysLoading = database
+-          .getUserDeviceKeys(this)
+-          .then((keys) => _userDeviceKeys = keys);
++        final newId = await _writeIsolatedLogin(
++            ticket,
++            managed,
++            () => database.insertClient(
++                  clientName,
++                  homeserver.toString(),
++                  initialAccessToken,
++                  accessTokenExpiresAt,
++                  newRefreshToken,
++                  initialUser,
++                  _deviceID,
++                  _deviceName,
++                  prevBatch,
++                  encryption?.pickledOlmAccount,
++                  newOidcClientId,
++                ),
++            ownsLogin: ownsLogin);
++        _checkIsolatedTransition(ticket, managed);
++        _id = newId;
++      }
++      _checkIsolatedTransition(ticket, managed);
++      userDeviceKeysLoading = database.getUserDeviceKeys(this).then((keys) {
++        if (managed == null || _sameIsolatedTransition(ticket, managed)) {
++          _userDeviceKeys = keys;
++        }
++        return keys;
++      });
+       roomsLoading = database.getRoomList(this).then((rooms) {
++        if (managed != null && !_sameIsolatedTransition(ticket, managed))
++          return;
+         _rooms = rooms;
+         _sortRooms();
+       });
+       _accountDataLoading = database.getAccountData().then((data) {
++        if (managed != null && !_sameIsolatedTransition(ticket, managed))
++          return;
+         _accountData = data;
+         _updatePushrules();
+       });
+@@ -2245,6 +2578,25 @@
+         await _discoveryDataLoading;
+       }
+ 
++      _checkIsolatedTransition(ticket, managed);
++      if (managed != null) {
++        if (!ownsLogin() ||
++            initialHomeserver == null ||
++            initialDevice == null ||
++            !managed.acceptsIsolatedLogin(
++                initialUser, initialDevice, initialHomeserver)) {
++          _retireIsolatedLogin();
++          throw const _StaleIsolatedLogin();
++        }
++        _isolatedLifetime = (
++          token: Object(),
++          database: managed,
++          executor: managed.inboundPhysicalGeneration,
++          user: initialUser,
++          device: initialDevice,
++          server: initialHomeserver
++        );
++      }
+       _initLock = false;
+       onLoginStateChanged.add(LoginState.loggedIn);
+       Logs().i(
+@@ -2257,12 +2609,19 @@
+         onInitStateChanged?.call(InitState.waitingForFirstSync);
+         await firstSyncReceived;
+       }
++      _checkIsolatedTransition(ticket, managed);
+       onInitStateChanged?.call(InitState.finished);
+       return;
++    } on _StaleIsolatedLogin {
++      rethrow;
+     } on ClientInitPreconditionError {
+       onInitStateChanged?.call(InitState.error);
+       rethrow;
+     } catch (e, s) {
++      if (managed != null) {
++        if (_sameIsolatedTransition(ticket, managed)) _retireIsolatedLogin();
++        rethrow;
++      }
+       Logs().wtf('Client initialization failed', e, s);
+       onLoginStateChanged.addError(e, s);
+       onInitStateChanged?.call(InitState.error);
+@@ -2284,11 +2643,44 @@
+ 
+   /// Used for testing only
+   void setUserId(String s) {
++    if (_userID != s && _managedInbound != null) _retireIsolatedLogin();
+     _userID = s;
++  }
++
++  Future<void> _clearIsolatedLogin(
++      IsolatedInboundSessionPersistence managed) async {
++    Logs().outputEvents.clear();
++    final encryptionToDispose = _encryption;
++    _retireIsolatedLogin();
++    final ticket = _isolatedAuthTransition;
++    await abortSync();
++    if (!_sameIsolatedTransition(ticket, managed))
++      throw const _StaleIsolatedLogin();
++    await managed.clearIsolatedLogin(
++      _isolatedAuthWriter,
++      () => _sameIsolatedTransition(ticket, managed),
++    );
++    if (!_sameIsolatedTransition(ticket, managed))
++      throw const _StaleIsolatedLogin();
++    super.bearerToken = null;
++    super.baseUri = null;
++    _id = _syncFilterId =
++        _userID = _deviceID = _deviceName = _prevBatch = _trackedUserIds = null;
++    _accessTokenExpiresAt = null;
++    _backgroundSync = true;
++    _rooms = [];
++    _eventsPendingDecryption.clear();
++    _encryption = null;
++    await encryptionToDispose?.dispose();
++    if (!_sameIsolatedTransition(ticket, managed))
++      throw const _StaleIsolatedLogin();
++    onLoginStateChanged.add(LoginState.loggedOut);
+   }
+ 
+   /// Resets all settings and stops the synchronisation.
+   Future<void> clear() async {
++    final managed = _managedInbound;
++    if (managed != null) return _clearIsolatedLogin(managed);
+     Logs().outputEvents.clear();
+     DatabaseApi? legacyDatabase;
+     if (legacyDatabaseBuilder != null) {
+@@ -2378,13 +2770,17 @@
+     }
+ 
+     _handleSoftLogoutFuture ??= () async {
++      final managed = _managedInbound;
++      _retireIsolatedLogin();
++      final ticket = _isolatedAuthTransition;
+       onLoginStateChanged.add(LoginState.softLoggedOut);
+       try {
+         await onSoftLogout(this);
+-        onLoginStateChanged.add(LoginState.loggedIn);
++        if (managed == null) onLoginStateChanged.add(LoginState.loggedIn);
+       } catch (e, s) {
+         Logs().w('Unable to refresh session after soft logout', e, s);
+-        await logout();
++        if (managed == null || _sameIsolatedTransition(ticket, managed))
++          await logout();
+         rethrow;
+       }
+     }();
+@@ -2480,6 +2876,19 @@
+         syncResp.itemCount,
+       );
+       if (_disposed || _aborted) return;
++      if (encryption?.keyManager.usesIsolatedInboundSessions == true) {
++        final lifetime = isolatedInboundLoginLifetime;
++        for (final pending in _eventsPendingDecryption.toList()) {
++          final sessionId = pending.event.content.tryGet<String>('session_id');
++          if (sessionId != null) {
++            retryIsolatedPendingDecryption(
++              pending.event.room.id,
++              sessionId,
++              lifetime,
++            );
++          }
++        }
++      }
+       _prevBatch = syncResp.nextBatch;
+       onSyncStatus.add(SyncStatusUpdate(SyncStatus.cleaningUp));
+       // ignore: unawaited_futures
+@@ -2874,18 +3283,96 @@
+ 
+   /// Stores event that came down /sync but didn't get decrypted because of missing keys yet.
+   final List<_EventPendingDecryption> _eventsPendingDecryption = [];
++  final Set<(Object, String, String)> _isolatedRetryScheduled = {};
++  final Set<(Object, String, String)> _isolatedRetryAgain = {};
++
++  /// Test-only pause inside the guarded delivery path. Production leaves it null.
++  Future<void> Function()? debugBeforeIsolatedRetryDelivery;
++
++  /// Retry an already received event only after its key or replay index commits.
++  /// The login lifetime is captured by the writer callback, so a later login
++  /// cannot release plaintext from the previous account's pending queue.
++  void retryIsolatedPendingDecryption(
++    String roomId,
++    String sessionId,
++    Object? loginLifetime,
++  ) {
++    if (loginLifetime == null ||
++        !identical(loginLifetime, isolatedInboundLoginLifetime) ||
++        !isLogged()) {
++      return;
++    }
++    final key = (loginLifetime, roomId, sessionId);
++    bool ownsRetry() =>
++        identical(loginLifetime, isolatedInboundLoginLifetime) &&
++        isLogged() &&
++        !_disposed &&
++        !_aborted;
++    if (!_isolatedRetryScheduled.add(key)) {
++      _isolatedRetryAgain.add(key);
++      return;
++    }
++    Timer.run(() async {
++      try {
++        if (!ownsRetry()) return;
++        final room = getRoomById(roomId);
++        final currentEncryption = encryption;
++        if (room == null || currentEncryption == null) return;
++        final succeeded = <_EventPendingDecryption>[];
++        final decrypted = <StrippedStateEvent>[];
++        for (final pending in _eventsPendingDecryption.toList()) {
++          if (pending.event.room.id != roomId ||
++              pending.event.content.tryGet<String>('session_id') != sessionId) {
++            continue;
++          }
++          final result = await currentEncryption.decryptRoomEvent(
++            pending.event,
++            updateType: EventUpdateType.decryptedTimelineQueue,
++            store: false,
++          );
++          if (!ownsRetry()) return;
++          if (result.type != EventTypes.Encrypted) {
++            succeeded.add(pending);
++            decrypted.add(result);
++          }
++        }
++        if (decrypted.isNotEmpty) {
++          await _handleRoomEvents(
++              room, decrypted, EventUpdateType.decryptedTimelineQueue,
++              store: false, stillCurrent: ownsRetry);
++          if (!ownsRetry()) return;
++          _eventsPendingDecryption.removeWhere(succeeded.contains);
++        }
++      } catch (error, stackTrace) {
++        Logs().e(
++            'Unable to retry isolated pending decryption', error, stackTrace);
++      } finally {
++        _isolatedRetryScheduled.remove(key);
++        if (_isolatedRetryAgain.remove(key)) {
++          retryIsolatedPendingDecryption(roomId, sessionId, loginLifetime);
++        }
++      }
++    });
++  }
+ 
+   Future<void> _handleRoomEvents(
+     Room room,
+     List<StrippedStateEvent> events,
+     EventUpdateType type, {
+     bool store = true,
++    bool Function()? stillCurrent,
+   }) async {
+     // Calling events can be omitted if they are outdated from the same sync. So
+     // we collect them first before we handle them.
+     final callEvents = <Event>[];
+ 
+     for (var event in events) {
++      if (stillCurrent != null && !stillCurrent()) return;
++      final beforeDelivery = debugBeforeIsolatedRetryDelivery;
++      if (stillCurrent != null && beforeDelivery != null) {
++        await beforeDelivery();
++        if (!stillCurrent()) return;
++      }
+       if (event.type == EventTypes.Encryption) {
+         // The client must ignore any new m.room.encryption event to prevent
+         // man-in-the-middle attacks!
+@@ -2915,6 +3402,7 @@
+           Event.fromMatrixEvent(event, room),
+           updateType: type,
+         );
++        if (stillCurrent != null && !stillCurrent()) return;
+ 
+         if (event.type == EventTypes.Encrypted) {
+           // if the event failed to decrypt, add it to the queue
+@@ -2927,7 +3415,7 @@
+       // Any kind of member change? We should invalidate the profile then:
+       if (event.type == EventTypes.RoomMember) {
+         final userId = event.stateKey;
+-        if (userId != null) {
++        if (userId != null && stillCurrent == null) {
+           // We do not re-request the profile here as this would lead to
+           // an unknown amount of network requests as we never know how many
+           // member change events can come down in a single sync update.
+@@ -2942,15 +3430,17 @@
+           room.getState(EventTypes.RoomMember, event.senderId) == null) {
+         // In order to correctly render room list previews we need to fetch the member from the database
+         final user = await database.getUser(event.senderId, room);
++        if (stillCurrent != null && !stillCurrent()) return;
+         if (user != null) {
+           room.setState(user);
+         }
+       }
+       await _updateRoomsByEventUpdate(room, event, type);
++      if (stillCurrent != null && !stillCurrent()) return;
+       if (store) {
+         await database.storeEventUpdate(room.id, event, type, this);
+       }
+-      if (event is MatrixEvent && encryptionEnabled) {
++      if (stillCurrent == null && event is MatrixEvent && encryptionEnabled) {
+         await encryption?.handleEventUpdate(
+           Event.fromMatrixEvent(event, room),
+           type,
+@@ -2958,6 +3448,7 @@
+       }
+ 
+       // ignore: deprecated_member_use_from_same_package
++      if (stillCurrent != null && !stillCurrent()) return;
+       onEvent.add(
+         // ignore: deprecated_member_use_from_same_package
+         EventUpdate(
+@@ -3988,7 +4479,13 @@
+   /// Stops the synchronization and closes the database. After this
+   /// you can safely make this Client instance null.
+   Future<void> dispose({bool closeDatabase = true}) async {
++    final managed = _managedInbound;
++    _retireIsolatedLogin();
+     _disposed = true;
++    if (managed != null) {
++      super.bearerToken = null;
++      _accessTokenExpiresAt = null;
++    }
+     await abortSync();
+     await encryption?.dispose();
+     _encryption = null;
+--- a/adapter/lib/database.dart
++++ b/adapter/lib/database.dart
+@@ -1,3 +1,6 @@
++// Existing schema migrations require Drift's experimental TableMigration API.
++// ignore_for_file: experimental_member_use
++
+ import 'dart:convert';
+ 
+ import 'package:drift/drift.dart';
+--- /dev/null
++++ b/adapter/lib/managed_inbound_writer_authority.dart
+@@ -0,0 +1,16 @@
++/// Authority for one physical, managed SQLite attachment.
++///
++/// The application implements this at its releasable connection boundary. A
++/// captured attachment must never be retargeted to a later executor. All
++/// methods are synchronous except waiting for a previously admitted write to
++/// settle. The native SQLite owner implements the final COMMIT disposition.
++abstract interface class ManagedInboundWriterAuthority {
++  Object capture();
++  bool owns(Object attachment);
++  T runWithAttachment<T>(Object attachment, T Function() body);
++  void arm(Object attachment);
++  void settle(Object attachment);
++  void revoke();
++  void renew();
++  Future<void> waitForSettlement();
++}
+--- a/adapter/lib/matrix_dart_sdk_drift_db.dart
++++ b/adapter/lib/matrix_dart_sdk_drift_db.dart
+@@ -1,7 +1,10 @@
+-// ignore_for_file: avoid_print, depend_on_referenced_packages, implementation_imports
++// Drift exposes resolvedEngine as internal, but the isolated writer uses its
++// identity to reject writes that escape a transaction or change attachment.
++// ignore_for_file: avoid_print, depend_on_referenced_packages, implementation_imports, invalid_use_of_internal_member
+ 
+ library matrix_dart_sdk_drift_db;
+ 
++import 'dart:async';
+ import 'dart:convert';
+ import 'dart:math';
+ 
+@@ -9,10 +12,12 @@
+ import 'package:matrix/encryption/utils/olm_session.dart';
+ import 'package:matrix/encryption/utils/outbound_group_session.dart';
+ import 'package:matrix/encryption/utils/ssss_cache.dart';
++import 'package:matrix/encryption/utils/managed_inbound_session_persistence.dart';
+ import 'package:matrix/encryption/utils/stored_inbound_group_session.dart';
+ import 'package:matrix/matrix.dart';
+ import 'package:matrix/src/utils/queued_to_device_event.dart';
+ import 'package:matrix_dart_sdk_drift_db/database.dart';
++import 'package:matrix_dart_sdk_drift_db/managed_inbound_writer_authority.dart';
+ 
+ typedef DatabaseBenchmarkFunction = Future<T> Function<T>(
+   String name,
+@@ -20,19 +25,124 @@
+   int? itemCount,
+ ]);
+ 
+-class MatrixSdkDriftDatabase implements DatabaseApi {
++class _InboundTransaction {
++  _InboundTransaction(this.engine, this.parent, this.attachment);
++
++  final Object engine;
++  final _InboundTransaction? parent;
++  final Object? attachment;
++  _InboundTransaction get root => parent?.root ?? this;
++  final stagedSessions = <(String, String)>{};
++  bool childActive = false;
++  bool authWrite = false;
++  final ownershipChecks = <bool Function()>[];
++  final commits = <void Function()>[];
++  final rollbacks = <void Function()>[];
++  bool active = true;
++}
++
++class MatrixSdkDriftDatabase
++    implements DatabaseApi, IsolatedInboundSessionPersistence {
+   @override
+   int get maxFileSize => 0;
+ 
+   @override
+   bool get supportsFileStoring => false;
+ 
+-  MatrixSdkDriftDBImplementation db;
++  MatrixSdkDriftDBImplementation _db;
++
++  // Managed mode restricts inbound writes to one physical attachment.
++  @override
++  final bool isolatedInboundSessions;
++  @override
++  final bool inboundUsesLoginLifetime;
++  Object _physicalGeneration = Object();
++  @override
++  Object get inboundPhysicalGeneration => _physicalGeneration;
++  final ManagedInboundWriterAuthority? _managedAuthority;
++  Object? _managedAttachment;
++  (String, String, String)? _loginBinding;
++  Future<void>? _closed;
++  bool _inboundUsable = true;
++  bool _clearedForNextLogin = false;
++  final _inboundZone = Object();
++  bool _inboundBusy = false;
++  Completer<void>? _inboundSettlement;
++  Future<void>? _ownedClear;
++  int _inboundEpoch = 0;
++  Object? _inboundOwner;
++  Object? _authWriter;
++
++  @override
++  int get inboundEpoch => _inboundEpoch;
++
++  @override
++  bool bindInboundOwner(Object owner) {
++    if (!inboundGenerationUsable) return false;
++    _inboundOwner ??= owner;
++    return identical(_inboundOwner, owner);
++  }
++
++  void _verifyInboundOwner(Object owner) {
++    if (!identical(_inboundOwner, owner)) {
++      throw StateError('Foreign isolated inbound writer');
++    }
++  }
++
++  MatrixSdkDriftDBImplementation get db {
++    if (isolatedInboundSessions)
++      throw StateError('Raw isolated database access');
++    return _db;
++  }
++
++  set db(MatrixSdkDriftDBImplementation value) {
++    if (isolatedInboundSessions)
++      throw StateError('Isolated database replacement');
++    _db = value;
++  }
++
++  @override
++  bool get inboundGenerationUsable =>
++      isolatedInboundSessions &&
++      _inboundUsable &&
++      (_managedAuthority == null ||
++          (_managedAttachment != null &&
++              _managedAuthority.owns(_managedAttachment!)));
++
++  @override
++  bool get inboundTransactionBusy => _inboundBusy;
++
++  @override
++  void invalidateInboundGeneration() {
++    _inboundUsable = false;
++    _managedAuthority?.revoke();
++  }
++
++  /// Synchronous native COMMIT fence for the app's close and logout entry.
++  /// The SDK retires its own login generation at the corresponding transition.
++  void revokeManagedCommitAuthority() => _managedAuthority?.revoke();
++
++  @override
++  bool acceptsIsolatedLogin(String user, String device, Uri server) {
++    final identity = (user, device, server.toString());
++    if (_managedAuthority != null && _loginBinding == null) {
++      _loginBinding = identity;
++    }
++    return _loginBinding == null || _loginBinding == identity;
++  }
++
++  void _refuseLegacyInboundWrite() {
++    if (isolatedInboundSessions) throw StateError('Untracked isolated writer');
++  }
+ 
+   String clientName;
+ 
+-  MatrixSdkDriftDatabase._(this.db, this.clientName,
+-      {this.benchmarkRunner = _benchmark});
++  MatrixSdkDriftDatabase._(this._db, this.clientName,
++      {this.benchmarkRunner = _benchmark,
++      this.isolatedInboundSessions = false,
++      this.inboundUsesLoginLifetime = false,
++      ManagedInboundWriterAuthority? managedAuthority})
++      : _managedAuthority = managedAuthority;
+ 
+   DatabaseBenchmarkFunction benchmarkRunner;
+ 
+@@ -61,11 +171,35 @@
+         benchmarkRunner: benchmark);
+   }
+ 
++  /// Opt-in attachment-bound writer for an app-owned DatabaseConnection.
++  /// The app must install the native SQLite COMMIT fence before this call.
++  static Future<MatrixSdkDriftDatabase> initManaged(
++    QueryExecutor executor,
++    String clientName,
++    ManagedInboundWriterAuthority authority, {
++    DatabaseBenchmarkFunction benchmark = _benchmark,
++  }) async {
++    final attachment = authority.capture();
++    if (!authority.owns(attachment)) {
++      throw StateError('Managed SQLite attachment unavailable');
++    }
++    final adapter = MatrixSdkDriftDatabase._(
++      MatrixSdkDriftDBImplementation(executor),
++      clientName,
++      benchmarkRunner: benchmark,
++      isolatedInboundSessions: true,
++      inboundUsesLoginLifetime: true,
++      managedAuthority: authority,
++    );
++    adapter._managedAttachment = attachment;
++    return adapter;
++  }
++
+   @override
+   Future<void> addSeenDeviceId(
+       String userId, String deviceId, String publicKeys) {
+     return runBenchmarked("Add Seen Device ID", () {
+-      return db.into(db.seenDeviceId).insertOnConflictUpdate(
++      return _db.into(_db.seenDeviceId).insertOnConflictUpdate(
+           SeenDeviceIdCompanion.insert(
+               userId: userId, deviceId: deviceId, publicKeys: publicKeys));
+     });
+@@ -74,50 +208,119 @@
+   @override
+   Future<void> addSeenPublicKey(String publicKey, String deviceId) {
+     return runBenchmarked("Add Seen Public Key", () {
+-      return db.into(db.seenPublicKey).insertOnConflictUpdate(
++      return _db.into(_db.seenPublicKey).insertOnConflictUpdate(
+           SeenPublicKeyCompanion.insert(
+               publicKey: publicKey, deviceId: deviceId));
+     });
+   }
+ 
+   @override
+-  Future<void> clear() async {
++  Future<void> clear() {
++    _refuseLegacyInboundWrite();
++    return _clearTables();
++  }
++
++  @override
++  Future<void> clearIsolatedLogin(
++      Object owner, bool Function() ownsTransition) async {
++    if (!inboundUsesLoginLifetime ||
++        !ownsTransition() ||
++        !identical(owner, _authWriter) ||
++        _closed != null ||
++        _ownedClear != null ||
++        !identical(_db.resolvedEngine, _db)) {
++      throw StateError('Unowned or concurrent isolated clear');
++    }
++    invalidateInboundGeneration();
++
++    bool ownsClear() => _closed == null && ownsTransition();
++    final clear = () async {
++      await _inboundSettlement?.future;
++      final authority = _managedAuthority;
++      final attachment = _managedAttachment;
++      if (authority != null) await authority.waitForSettlement();
++      if (!ownsClear()) throw StateError('Isolated clear authority lost');
++      if (authority == null) {
++        await _clearTables();
++      } else {
++        if (attachment == null || !authority.owns(attachment)) {
++          throw StateError('Managed clear attachment unavailable');
++        }
++        authority.renew();
++        var armed = false;
++        try {
++          await authority.runWithAttachment(
++              attachment,
++              () => _clearTables(
++                    onTransactionStart: () {
++                      if (!ownsClear())
++                        throw StateError('Managed clear authority lost');
++                      authority.arm(attachment);
++                      armed = true;
++                    },
++                  ));
++        } finally {
++          if (armed) authority.settle(attachment);
++          authority.revoke();
++        }
++      }
++      if (!ownsClear())
++        throw StateError('Isolated clear authority lost after settlement');
++      _clearedForNextLogin = true;
++    }();
++    _ownedClear = clear;
++    try {
++      await clear;
++    } finally {
++      _ownedClear = null;
++    }
++  }
++
++  Future<void> _clearTables({void Function()? onTransactionStart}) {
+     return runBenchmarked("Clear", () async {
+-      await db.customStatement('PRAGMA foreign_keys = OFF');
++      await _db.customStatement('PRAGMA foreign_keys = OFF');
+       try {
+-        await transaction(() async {
+-          for (final table in db.allTables) {
+-            await db.delete(table).go();
++        await _db.transaction(() async {
++          onTransactionStart?.call();
++          for (final table in _db.allTables) {
++            await _db.delete(table).go();
+           }
+         });
+       } finally {
+-        await db.customStatement('PRAGMA foreign_keys = ON');
++        await _db.customStatement('PRAGMA foreign_keys = ON');
+       }
+     });
+   }
+ 
+   @override
+   Future<void> clearCache() async {
+-    await db.delete(db.customCacheData).go();
+-    await db.delete(db.cachedProfileData).go();
++    await _db.delete(_db.customCacheData).go();
++    await _db.delete(_db.cachedProfileData).go();
+   }
+ 
+   @override
+   Future clearSSSSCache() {
+     return runBenchmarked("Clear SSSS Cache", () {
+-      return db.delete(db.sSSSCacheData).go();
++      return _db.delete(_db.sSSSCacheData).go();
+     });
+   }
+ 
+   @override
+   Future close() {
+-    return db.close();
++    if (!isolatedInboundSessions) return _db.close();
++    invalidateInboundGeneration();
++    return _closed ??= () async {
++      await _inboundSettlement?.future;
++      final clear = _ownedClear;
++      if (clear != null) await clear;
++      await _db.close();
++    }();
+   }
+ 
+   @override
+   Future<void> delete() async {
+     await clear();
+-    await db.close();
++    await _db.close();
+ 
+     //TODO: Actually delete the file
+   }
+@@ -125,9 +328,9 @@
+   @override
+   Future deleteFromToDeviceQueue(int id) async {
+     return runBenchmarked("Delete from To Device Queue", () {
+-      return db.transaction(
++      return _db.transaction(
+         () async {
+-          await (db.delete(db.toDeviceQueue)..where((t) => t.id.equals(id)))
++          await (_db.delete(_db.toDeviceQueue)..where((t) => t.id.equals(id)))
+               .go();
+         },
+       );
+@@ -142,7 +345,7 @@
+   @override
+   Future<void> deleteTimelineForRoom(String roomId) {
+     return runBenchmarked("Delete timeline for room", () {
+-      return (db.delete(db.timelineFragmentData)
++      return (_db.delete(_db.timelineFragmentData)
+             ..where((tbl) => tbl.roomId.equals(roomId)))
+           .go();
+     });
+@@ -151,7 +354,7 @@
+   @override
+   Future<String?> deviceIdSeen(userId, deviceId) async {
+     return runBenchmarked("Get Device Id Seen", () async {
+-      return (await (db.select(db.seenDeviceId)
++      return (await (_db.select(_db.seenDeviceId)
+                 ..where((tbl) =>
+                     tbl.userId.equals(userId) & tbl.deviceId.equals(deviceId)))
+               .getSingleOrNull())
+@@ -168,32 +371,32 @@
+   @override
+   Future<void> forgetRoom(String roomId) async {
+     return runBenchmarked("Forget Room", () async {
+-      await db.transaction(() async {
+-        await (db.delete(db.eventData)
++      await _db.transaction(() async {
++        await (_db.delete(_db.eventData)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .go();
+ 
+-        await (db.delete(db.preloadRoomState)
++        await (_db.delete(_db.preloadRoomState)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .go();
+ 
+-        await (db.delete(db.nonPreloadRoomState)
++        await (_db.delete(_db.nonPreloadRoomState)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .go();
+ 
+-        await (db.delete(db.roomMembers)
++        await (_db.delete(_db.roomMembers)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .go();
+ 
+-        await (db.delete(db.roomAccountData)
++        await (_db.delete(_db.roomAccountData)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .go();
+ 
+-        await (db.delete(db.roomData)
++        await (_db.delete(_db.roomData)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .go();
+ 
+-        await (db.delete(db.readReceiptStateData)
++        await (_db.delete(_db.readReceiptStateData)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .go();
+       });
+@@ -205,8 +408,8 @@
+     return runBenchmarked("Get account data", () async {
+       final result = <String, BasicEvent>{};
+ 
+-      await db.transaction(() async {
+-        var data = await db.select(db.accountData).get();
++      await _db.transaction(() async {
++        var data = await _db.select(_db.accountData).get();
+         for (var entry in data) {
+           result[entry.type] =
+               BasicEvent(type: entry.type, content: jsonDecode(entry.content));
+@@ -220,7 +423,7 @@
+   @override
+   Future<List<StoredInboundGroupSession>> getAllInboundGroupSessions() async {
+     return runBenchmarked("Get all inbound group sessions", () async {
+-      var data = await db.select(db.inboundGroupSession).get();
++      var data = await _db.select(_db.inboundGroupSession).get();
+ 
+       return (data.map((e) => StoredInboundGroupSession(
+           roomId: e.roomId,
+@@ -238,7 +441,7 @@
+   @override
+   Future<Map<String, Map>> getAllOlmSessions() async {
+     return runBenchmarked("Get all Olm Sessions", () async {
+-      var data = await db.select(db.olmSessionData).get();
++      var data = await _db.select(_db.olmSessionData).get();
+ 
+       var result = <String, Map>{};
+       for (var entry in data) {
+@@ -261,12 +464,16 @@
+   Future<Map<String, dynamic>?> getClient(String name) async {
+     return runBenchmarked("Get Client", () async {
+       Map<String, dynamic>? result;
+-      var entry = await (db.select(db.clientData)
++      var entry = await (_db.select(_db.clientData)
+             ..where((tbl) => tbl.id.equals(0)))
+           .getSingleOrNull();
+ 
+       if (entry == null) {
+         return null;
++      }
++      if (inboundUsesLoginLifetime &&
++          (name != clientName || entry.name != clientName)) {
++        throw StateError('Managed client store binding mismatch');
+       }
+ 
+       result = {};
+@@ -291,7 +498,7 @@
+   @override
+   Future<Event?> getEventById(String eventId, Room room) async {
+     return runBenchmarked("Get event by id", () async {
+-      var data = await (db.select(db.eventData)
++      var data = await (_db.select(_db.eventData)
+             ..where((tbl) =>
+                 tbl.roomId.equals(room.id) & tbl.eventId.equals(eventId))
+             ..limit(1))
+@@ -309,15 +516,15 @@
+   Future<List<String>> getEventIdList(Room room,
+       {int start = 0, bool includeSending = false, int? limit}) async {
+     return runBenchmarked("Get event id list", () async {
+-      return await db.transaction(() async {
++      return await _db.transaction(() async {
+         var sending = includeSending
+-            ? await (db.select(db.timelineFragmentData)
++            ? await (_db.select(_db.timelineFragmentData)
+                   ..where((tbl) =>
+                       tbl.roomId.equals(room.id) & tbl.sending.equals(true)))
+                 .getSingleOrNull()
+             : null;
+ 
+-        var sent = await (db.select(db.timelineFragmentData)
++        var sent = await (_db.select(_db.timelineFragmentData)
+               ..where((tbl) =>
+                   tbl.roomId.equals(room.id) & tbl.sending.equals(false)))
+             .getSingleOrNull();
+@@ -346,17 +553,17 @@
+   Future<List<Event>> getEventList(Room room,
+       {int start = 0, bool onlySending = false, int? limit}) async {
+     return runBenchmarked("Get event list", () async {
+-      var data = await db.transaction(() async {
++      var data = await _db.transaction(() async {
+         TimelineFragmentDataData? sending;
+ 
+         if (start == 0) {
+-          sending = await (db.select(db.timelineFragmentData)
++          sending = await (_db.select(_db.timelineFragmentData)
+                 ..where((tbl) =>
+                     tbl.roomId.equals(room.id) & tbl.sending.equals(true)))
+               .getSingleOrNull();
+         }
+ 
+-        var sent = await (db.select(db.timelineFragmentData)
++        var sent = await (_db.select(_db.timelineFragmentData)
+               ..where((tbl) =>
+                   tbl.roomId.equals(room.id) & tbl.sending.equals(false)))
+             .getSingleOrNull();
+@@ -387,7 +594,7 @@
+   }
+ 
+   Future<List<Event>> _getEventsByIds(List<String> eventIds, Room room) async {
+-    var data = await (db.select(db.eventData)
++    var data = await (_db.select(_db.eventData)
+           ..where(
+               (tbl) => tbl.roomId.equals(room.id) & tbl.eventId.isIn(eventIds)))
+         .get();
+@@ -411,7 +618,7 @@
+   Future<StoredInboundGroupSession?> getInboundGroupSession(
+       String roomId, String sessionId) async {
+     return runBenchmarked("Get inbound group session", () async {
+-      var data = await (db.select(db.inboundGroupSession)
++      var data = await (_db.select(_db.inboundGroupSession)
+             ..where((tbl) =>
+                 tbl.roomId.equals(roomId) & tbl.sessionId.equals(sessionId)))
+           .getSingleOrNull();
+@@ -437,7 +644,7 @@
+   Future<List<StoredInboundGroupSession>>
+       getInboundGroupSessionsToUpload() async {
+     return runBenchmarked("Get inbound group sessions to upload", () async {
+-      var data = await (db.select(db.inboundGroupSession)
++      var data = await (_db.select(_db.inboundGroupSession)
+             ..where((tbl) => tbl.uploaded.equals(false)))
+           .get();
+ 
+@@ -458,7 +665,7 @@
+   Future<List<String>> getLastSentMessageUserDeviceKey(
+       String userId, String deviceId) async {
+     return runBenchmarked("Get last sent message user device key", () async {
+-      var data = await (db.select(db.userDeviceKey)
++      var data = await (_db.select(_db.userDeviceKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.deviceId.equals(deviceId)))
+           .getSingleOrNull();
+@@ -472,7 +679,7 @@
+   Future<List<OlmSession>> getOlmSessions(
+       String identityKey, String userId) async {
+     return runBenchmarked("Get olm sessions", () async {
+-      var data = await (db.select(db.olmSessionData)
++      var data = await (_db.select(_db.olmSessionData)
+             ..where((tbl) => tbl.identityKey.equals(identityKey)))
+           .get();
+ 
+@@ -501,7 +708,7 @@
+   Future<OutboundGroupSession?> getOutboundGroupSession(
+       String roomId, String userId) async {
+     return runBenchmarked("Get outbound group session", () async {
+-      var data = await (db.select(db.outboundGroupSessionData)
++      var data = await (_db.select(_db.outboundGroupSessionData)
+             ..where((tbl) => tbl.roomId.equals(roomId)))
+           .getSingleOrNull();
+ 
+@@ -519,7 +726,7 @@
+   @override
+   Future<CachedPresence?> getPresence(String userId) async {
+     return runBenchmarked("Get presence", () async {
+-      var data = await (db.select(db.presenceData)
++      var data = await (_db.select(_db.presenceData)
+             ..where((tbl) => tbl.userId.equals(userId)))
+           .getSingleOrNull();
+ 
+@@ -534,9 +741,9 @@
+     return runBenchmarked("Get room list", () async {
+       final rooms = <String, Room>{};
+ 
+-      await db.transaction(() async {
+-        var allRooms = await db.select(db.roomData).get();
+-        var allReceipts = await db.select(db.readReceiptStateData).get();
++      await _db.transaction(() async {
++        var allRooms = await _db.select(_db.roomData).get();
++        var allReceipts = await _db.select(_db.readReceiptStateData).get();
+ 
+         for (var data in allRooms) {
+           var room = Room.fromJson(jsonDecode(data.content), client);
+@@ -551,7 +758,7 @@
+           rooms[room.id] = room;
+         }
+ 
+-        var preloadStates = await db.select(db.preloadRoomState).get();
++        var preloadStates = await _db.select(_db.preloadRoomState).get();
+ 
+         for (var state in preloadStates) {
+           var room = rooms[state.roomId];
+@@ -564,7 +771,7 @@
+           room.setState(event);
+         }
+ 
+-        var accountDatas = await db.select(db.roomAccountData).get();
++        var accountDatas = await _db.select(_db.roomAccountData).get();
+ 
+         for (var accountData in accountDatas) {
+           var event = BasicEvent.fromJson(jsonDecode(accountData.content));
+@@ -586,7 +793,7 @@
+   @override
+   Future<SSSSCache?> getSSSSCache(String type) async {
+     return runBenchmarked("Get SSSS Cache", () async {
+-      var data = await (db.select(db.sSSSCacheData)
++      var data = await (_db.select(_db.sSSSCacheData)
+             ..where((tbl) => tbl.type.equals(type)))
+           .getSingleOrNull();
+ 
+@@ -606,8 +813,8 @@
+   Future<Room?> getSingleRoom(Client client, String roomId,
+       {bool loadImportantStates = true}) {
+     return runBenchmarked("Get single room", () async {
+-      return db.transaction(() async {
+-        var roomData = await (db.select(db.roomData)
++      return _db.transaction(() async {
++        var roomData = await (_db.select(_db.roomData)
+               ..where((tbl) => tbl.roomId.equals(roomId))
+               ..limit(1))
+             .getSingleOrNull();
+@@ -618,12 +825,12 @@
+ 
+         final room = Room.fromJson(jsonDecode(roomData.content), client);
+ 
+-        var receiptState = await (db.select(db.readReceiptStateData)
++        var receiptState = await (_db.select(_db.readReceiptStateData)
+               ..where((tbl) => tbl.roomId.equals(roomId))
+               ..limit(1))
+             .getSingleOrNull();
+ 
+-        var roomAccountData = await (db.select(db.roomAccountData)
++        var roomAccountData = await (_db.select(_db.roomAccountData)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .get();
+ 
+@@ -638,7 +845,7 @@
+         }
+ 
+         if (loadImportantStates) {
+-          var states = await (db.select(db.preloadRoomState)
++          var states = await (_db.select(_db.preloadRoomState)
+                 ..where((tbl) => tbl.roomId.equals(roomId)))
+               .get();
+           for (var state in states) {
+@@ -655,7 +862,8 @@
+   @override
+   Future<List<QueuedToDeviceEvent>> getToDeviceEventQueue() async {
+     return runBenchmarked("Get to device event queue", () async {
+-      var data = await db.transaction(() => db.select(db.toDeviceQueue).get());
++      var data =
++          await _db.transaction(() => _db.select(_db.toDeviceQueue).get());
+       return data
+           .map((e) => QueuedToDeviceEvent(
+               id: e.id,
+@@ -671,7 +879,7 @@
+       List<String> events, Room room) async {
+     return runBenchmarked("Get unimportant room event states for room",
+         () async {
+-      var states = await (db.select(db.nonPreloadRoomState)
++      var states = await (_db.select(_db.nonPreloadRoomState)
+             ..where(
+                 (tbl) => tbl.roomId.equals(room.id) & tbl.type.isNotIn(events)))
+           .get();
+@@ -685,7 +893,7 @@
+   @override
+   Future<User?> getUser(String userId, Room room) async {
+     return runBenchmarked("Get user", () async {
+-      var data = await (db.select(db.roomMembers)
++      var data = await (_db.select(_db.roomMembers)
+             ..where((tbl) =>
+                 tbl.roomId.equals(room.id) & tbl.userId.equals(userId)))
+           .getSingleOrNull();
+@@ -702,8 +910,8 @@
+   Future<Map<String, DeviceKeysList>> getUserDeviceKeys(Client client) async {
+     // TODO: Why is this not implemented
+     return {};
+-    // return db.transaction(() async {
+-    //   var keyInfos = await db.select(db.userDeviceKeyInfo).get();
++    // return _db.transaction(() async {
++    //   var keyInfos = await _db.select(_db.userDeviceKeyInfo).get();
+     //   if (keyInfos.isEmpty) {
+     //     return {};
+     //   }
+@@ -712,9 +920,9 @@
+     //     for (var entry in keyInfos) entry.userId: entry.outdated
+     //   };
+ 
+-    //   final userDeviceKeys = await db.select(db.userDeviceKey).get();
+-
+-    // final userCrossSigningKeys = await db.select(db.userCrossSigningKeys).get()
++    //   final userDeviceKeys = await _db.select(_db.userDeviceKey).get();
++
++    // final userCrossSigningKeys = await _db.select(_db.userCrossSigningKeys).get()
+     // final userCrossSigningKeys =
+     //     await instance.userCrossSigningKeys.where().findAll();
+ 
+@@ -761,7 +969,7 @@
+   @override
+   Future<List<User>> getUsers(Room room) async {
+     return runBenchmarked("Get users", () async {
+-      var users = await (db.select(db.roomMembers)
++      var users = await (_db.select(_db.roomMembers)
+             ..where((tbl) => tbl.roomId.equals(room.id)))
+           .get();
+ 
+@@ -791,8 +999,15 @@
+     String? olmAccount,
+     String? oidcClientId,
+   ) async {
++    if (inboundUsesLoginLifetime &&
++        _currentInboundTransaction()?.authWrite != true) {
++      throw StateError('Unowned isolated credential write');
++    }
++    if (inboundUsesLoginLifetime && name != clientName) {
++      throw StateError('Managed client store binding mismatch');
++    }
+     return runBenchmarked("Insert client", () async {
+-      await db.into(db.clientData).insertOnConflictUpdate(
++      await _db.into(_db.clientData).insertOnConflictUpdate(
+           ClientDataCompanion.insert(
+               id: const Value(0),
+               name: name,
+@@ -812,8 +1027,8 @@
+   @override
+   Future insertIntoToDeviceQueue(String type, String txnId, String content) {
+     return runBenchmarked("Insert into to device queue", () async {
+-      return db.transaction(() async {
+-        return await db.into(db.toDeviceQueue).insert(
++      return _db.transaction(() async {
++        return await _db.into(_db.toDeviceQueue).insert(
+             ToDeviceQueueCompanion.insert(
+                 type: type, txnId: txnId, content: content));
+       });
+@@ -823,9 +1038,10 @@
+   @override
+   Future markInboundGroupSessionAsUploaded(
+       String roomId, String sessionId) async {
++    _refuseLegacyInboundWrite();
+     return runBenchmarked("Mark inbound group session as uploaded", () async {
+-      await db.transaction(() async {
+-        var existing = await (db.select(db.inboundGroupSession)
++      await _db.transaction(() async {
++        var existing = await (_db.select(_db.inboundGroupSession)
+               ..where((tbl) =>
+                   tbl.roomId.equals(roomId) & tbl.sessionId.equals(sessionId)))
+             .getSingleOrNull();
+@@ -834,8 +1050,8 @@
+           return;
+         }
+ 
+-        await db
+-            .into(db.inboundGroupSession)
++        await _db
++            .into(_db.inboundGroupSession)
+             .insertOnConflictUpdate(existing.copyWith(uploaded: true));
+       });
+     });
+@@ -843,9 +1059,10 @@
+ 
+   @override
+   Future markInboundGroupSessionsAsNeedingUpload() async {
++    _refuseLegacyInboundWrite();
+     return runBenchmarked("Mark inbound group sessions as needing upload",
+         () async {
+-      return db.update(db.inboundGroupSession)
++      return _db.update(_db.inboundGroupSession)
+         ..write(const InboundGroupSessionCompanion(uploaded: Value(false)));
+     });
+   }
+@@ -853,7 +1070,7 @@
+   @override
+   Future<String?> publicKeySeen(String publicKey) async {
+     return runBenchmarked("public key seen", () async {
+-      return (await (db.select(db.seenPublicKey)
++      return (await (_db.select(_db.seenPublicKey)
+                 ..where((tbl) => tbl.publicKey.equals(publicKey)))
+               .getSingleOrNull())
+           ?.deviceId;
+@@ -863,13 +1080,13 @@
+   @override
+   Future removeEvent(String eventId, String roomId) {
+     return runBenchmarked("Remove event", () async {
+-      return db.transaction(() async {
+-        await (db.delete(db.eventData)
++      return _db.transaction(() async {
++        await (_db.delete(_db.eventData)
+               ..where((tbl) =>
+                   tbl.roomId.equals(roomId) & tbl.eventId.equals(eventId)))
+             .go();
+ 
+-        var frags = await (db.select(db.timelineFragmentData)
++        var frags = await (_db.select(_db.timelineFragmentData)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .get();
+ 
+@@ -877,7 +1094,7 @@
+           var fragments = jsonDecode(frag.fragmentsList) as List<dynamic>;
+           fragments.remove(eventId);
+ 
+-          await db.into(db.timelineFragmentData).insertOnConflictUpdate(
++          await _db.into(_db.timelineFragmentData).insertOnConflictUpdate(
+               frag.copyWith(fragmentsList: jsonEncode(fragments)));
+         }
+       });
+@@ -887,7 +1104,7 @@
+   @override
+   Future removeOutboundGroupSession(String roomId) {
+     return runBenchmarked("Remove outbound group session", () async {
+-      return (db.delete(db.outboundGroupSessionData)
++      return (_db.delete(_db.outboundGroupSessionData)
+             ..where((tbl) => tbl.roomId.equals(roomId)))
+           .go();
+     });
+@@ -896,7 +1113,7 @@
+   @override
+   Future removeUserCrossSigningKey(String userId, String publicKey) {
+     return runBenchmarked("remove user cross signing key", () async {
+-      return (db.delete(db.userCrossSigningKey)
++      return (_db.delete(_db.userCrossSigningKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.publicKey.equals(publicKey)))
+           .go();
+@@ -906,7 +1123,7 @@
+   @override
+   Future removeUserDeviceKey(String userId, String deviceId) {
+     return runBenchmarked("Remove user device key", () async {
+-      return (db.delete(db.userDeviceKey)
++      return (_db.delete(_db.userDeviceKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.deviceId.equals(deviceId)))
+           .go();
+@@ -917,7 +1134,7 @@
+   Future setBlockedUserCrossSigningKey(
+       bool blocked, String userId, String publicKey) async {
+     return runBenchmarked("set blocked user cross signing key", () async {
+-      var existing = await (db.select(db.userCrossSigningKey)
++      var existing = await (_db.select(_db.userCrossSigningKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.publicKey.equals(publicKey)))
+           .getSingleOrNull();
+@@ -925,9 +1142,8 @@
+       if (existing == null) {
+         return;
+       }
+-
+-      await db
+-          .into(db.userCrossSigningKey)
++      await _db
++          .into(_db.userCrossSigningKey)
+           .insertOnConflictUpdate(existing.copyWith(blocked: blocked));
+     });
+   }
+@@ -936,7 +1152,7 @@
+   Future setBlockedUserDeviceKey(
+       bool blocked, String userId, String deviceId) async {
+     return runBenchmarked("set blocked user device key", () async {
+-      var existing = await (db.select(db.userDeviceKey)
++      var existing = await (_db.select(_db.userDeviceKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.deviceId.equals(deviceId)))
+           .getSingleOrNull();
+@@ -945,8 +1161,8 @@
+         return;
+       }
+ 
+-      await db
+-          .into(db.userDeviceKey)
++      await _db
++          .into(_db.userDeviceKey)
+           .insertOnConflictUpdate(existing.copyWith(blocked: blocked));
+     });
+   }
+@@ -955,7 +1171,7 @@
+   Future setLastActiveUserDeviceKey(
+       int lastActive, String userId, String deviceId) async {
+     return runBenchmarked("set last active user device key", () async {
+-      var key = await (db.select(db.userDeviceKey)
++      var key = await (_db.select(_db.userDeviceKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.deviceId.equals(deviceId)))
+           .getSingleOrNull();
+@@ -964,8 +1180,8 @@
+         return;
+       }
+ 
+-      await db
+-          .into(db.userDeviceKey)
++      await _db
++          .into(_db.userDeviceKey)
+           .insertOnConflictUpdate(key.copyWith(lastActive: lastActive));
+     });
+   }
+@@ -974,7 +1190,7 @@
+   Future setLastSentMessageUserDeviceKey(
+       String lastSentMessage, String userId, String deviceId) async {
+     return runBenchmarked("Set last sent message user device key", () async {
+-      var key = await (db.select(db.userDeviceKey)
++      var key = await (_db.select(_db.userDeviceKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.deviceId.equals(deviceId)))
+           .getSingleOrNull();
+@@ -983,7 +1199,7 @@
+         return;
+       }
+ 
+-      await db.into(db.userDeviceKey).insertOnConflictUpdate(
++      await _db.into(_db.userDeviceKey).insertOnConflictUpdate(
+           key.copyWith(lastSentMessage: lastSentMessage));
+     });
+   }
+@@ -992,8 +1208,8 @@
+   Future setRoomPrevBatch(
+       String? prevBatch, String roomId, Client client) async {
+     return runBenchmarked("set room prev batch", () async {
+-      await db.transaction(() async {
+-        var existing = await (db.select(db.roomData)
++      await _db.transaction(() async {
++        var existing = await (_db.select(_db.roomData)
+               ..where((tbl) => tbl.roomId.equals(roomId)))
+             .getSingleOrNull();
+ 
+@@ -1005,8 +1221,8 @@
+         room.prev_batch = prevBatch;
+         var content = jsonEncode(room.toJson());
+ 
+-        await db
+-            .into(db.roomData)
++        await _db
++            .into(_db.roomData)
+             .insertOnConflictUpdate(existing.copyWith(content: content));
+       });
+     });
+@@ -1016,7 +1232,7 @@
+   Future setVerifiedUserCrossSigningKey(
+       bool verified, String userId, String publicKey) async {
+     return runBenchmarked("set verified user cross signing key", () async {
+-      var existing = await (db.select(db.userCrossSigningKey)
++      var existing = await (_db.select(_db.userCrossSigningKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.publicKey.equals(publicKey)))
+           .getSingleOrNull();
+@@ -1025,8 +1241,8 @@
+         return;
+       }
+ 
+-      await db
+-          .into(db.userCrossSigningKey)
++      await _db
++          .into(_db.userCrossSigningKey)
+           .insertOnConflictUpdate(existing.copyWith(verified: verified));
+     });
+   }
+@@ -1035,7 +1251,7 @@
+   Future setVerifiedUserDeviceKey(
+       bool verified, String userId, String deviceId) async {
+     return runBenchmarked("set verified user device key", () async {
+-      var existing = await (db.select(db.userDeviceKey)
++      var existing = await (_db.select(_db.userDeviceKey)
+             ..where((tbl) =>
+                 tbl.userId.equals(userId) & tbl.deviceId.equals(deviceId)))
+           .getSingleOrNull();
+@@ -1044,8 +1260,8 @@
+         return;
+       }
+ 
+-      await db
+-          .into(db.userDeviceKey)
++      await _db
++          .into(_db.userDeviceKey)
+           .insertOnConflictUpdate(existing.copyWith(verified: verified));
+     });
+   }
+@@ -1053,8 +1269,8 @@
+   @override
+   Future storeAccountData(String type, Map<String, Object?> content) async {
+     return runBenchmarked("Store account data", () async {
+-      return db.transaction(() async {
+-        await db.into(db.accountData).insertOnConflictUpdate(
++      return _db.transaction(() async {
++        await _db.into(_db.accountData).insertOnConflictUpdate(
+             AccountDataCompanion.insert(
+                 type: type, content: jsonEncode(content)));
+       });
+@@ -1083,13 +1299,13 @@
+         if (redactedEvent != null) {
+           redactedEvent.setRedactionEvent(redactionEvent);
+ 
+-          await db.transaction(() async {
++          await _db.transaction(() async {
+             var data = EventDataCompanion.insert(
+                 roomId: roomId,
+                 eventId: eventId!,
+                 content: jsonEncode(redactedEvent.toJson()));
+ 
+-            await db.into(db.eventData).insertOnConflictUpdate(data);
++            await _db.into(_db.eventData).insertOnConflictUpdate(data);
+           });
+         }
+       }
+@@ -1099,7 +1315,7 @@
+         final timelineEvent = Event.fromMatrixEvent(event, tmpRoom);
+         final eventId = event.eventId;
+ 
+-        final prevEvent = await (db.select(db.eventData)
++        final prevEvent = await (_db.select(_db.eventData)
+               ..where((tbl) =>
+                   tbl.roomId.equals(roomId) & tbl.eventId.equals(eventId))
+               ..limit(1))
+@@ -1131,16 +1347,16 @@
+ 
+         final transactionId = timelineEvent.transactionId;
+ 
+-        await db.transaction(() async {
+-          await db.into(db.eventData).insertOnConflictUpdate(
++        await _db.transaction(() async {
++          await _db.into(_db.eventData).insertOnConflictUpdate(
+               EventDataCompanion.insert(
+                   roomId: roomId,
+                   eventId: eventId,
+                   content: jsonEncode(timelineEvent)));
+         });
+ 
+-        await db.transaction(() async {
+-          var prevData = await (db.select(db.timelineFragmentData)
++        await _db.transaction(() async {
++          var prevData = await (_db.select(_db.timelineFragmentData)
+                 ..where((tbl) =>
+                     tbl.roomId.equals(roomId) &
+                     tbl.sending.equals(!status.isSent))
+@@ -1167,7 +1383,7 @@
+             fragments.insert(0, eventId);
+           }
+ 
+-          await db.into(db.timelineFragmentData).insertOnConflictUpdate(
++          await _db.into(_db.timelineFragmentData).insertOnConflictUpdate(
+               TimelineFragmentDataCompanion.insert(
+                   roomId: roomId,
+                   sending: sending,
+@@ -1175,7 +1391,7 @@
+         });
+ 
+         if (status.isSent) {
+-          var sending = await (db.select(db.timelineFragmentData)
++          var sending = await (_db.select(_db.timelineFragmentData)
+                 ..where((tbl) =>
+                     tbl.roomId.equals(roomId) & tbl.sending.equals(true)))
+               .getSingleOrNull();
+@@ -1185,7 +1401,7 @@
+             var index = ids.indexOf(eventId);
+             if (index != -1) {
+               ids.removeAt(index);
+-              await db.into(db.timelineFragmentData).insertOnConflictUpdate(
++              await _db.into(_db.timelineFragmentData).insertOnConflictUpdate(
+                   TimelineFragmentDataCompanion.insert(
+                       roomId: roomId,
+                       sending: true,
+@@ -1209,8 +1425,8 @@
+             EventUpdateType.inviteState,
+           }.contains(type)) {
+         if (event.type == EventTypes.RoomMember) {
+-          await db.transaction(() async {
+-            await db.into(db.roomMembers).insertOnConflictUpdate(
++          await _db.transaction(() async {
++            await _db.into(_db.roomMembers).insertOnConflictUpdate(
+                 RoomMembersCompanion.insert(
+                     roomId: roomId,
+                     userId: stateKey,
+@@ -1219,10 +1435,10 @@
+         } else {
+           final type = event.type;
+ 
+-          await db.transaction(() async {
++          await _db.transaction(() async {
+             if (client.importantStateEvents.contains(type)) {
+               var content = event.toJson();
+-              await db.into(db.preloadRoomState).insertOnConflictUpdate(
++              await _db.into(_db.preloadRoomState).insertOnConflictUpdate(
+                   PreloadRoomStateCompanion.insert(
+                       roomId: roomId,
+                       type: type,
+@@ -1230,7 +1446,7 @@
+                       content: jsonEncode(content)));
+             } else {
+               var content = event.toJson();
+-              await db.into(db.nonPreloadRoomState).insertOnConflictUpdate(
++              await _db.into(_db.nonPreloadRoomState).insertOnConflictUpdate(
+                   NonPreloadRoomStateCompanion.insert(
+                       roomId: roomId,
+                       type: type,
+@@ -1258,8 +1474,9 @@
+       String allowedAtIndex,
+       String senderKey,
+       String senderClaimedKey) {
++    _refuseLegacyInboundWrite();
+     return runBenchmarked("Store inbound group session", () async {
+-      return db.into(db.inboundGroupSession).insertOnConflictUpdate(
++      return _db.into(_db.inboundGroupSession).insertOnConflictUpdate(
+           InboundGroupSessionCompanion.insert(
+               roomId: roomId,
+               sessionId: sessionId,
+@@ -1277,7 +1494,7 @@
+   Future storeOlmSession(
+       String identityKey, String sessionId, String pickle, int lastReceived) {
+     return runBenchmarked("Store olm session", () async {
+-      return db.into(db.olmSessionData).insertOnConflictUpdate(
++      return _db.into(_db.olmSessionData).insertOnConflictUpdate(
+           OlmSessionDataCompanion.insert(
+               identityKey: identityKey,
+               sessionId: sessionId,
+@@ -1290,7 +1507,7 @@
+   Future storeOutboundGroupSession(
+       String roomId, String pickle, String deviceIds, int creationTime) {
+     return runBenchmarked("Store outbound group session", () async {
+-      return db.into(db.outboundGroupSessionData).insertOnConflictUpdate(
++      return _db.into(_db.outboundGroupSessionData).insertOnConflictUpdate(
+           OutboundGroupSessionDataCompanion.insert(
+               roomId: roomId,
+               pickle: pickle,
+@@ -1302,7 +1519,7 @@
+   @override
+   Future<void> storePresence(String userId, CachedPresence presence) {
+     return runBenchmarked("Store presence", () {
+-      return db.into(db.presenceData).insertOnConflictUpdate(
++      return _db.into(_db.presenceData).insertOnConflictUpdate(
+           PresenceDataCompanion.insert(
+               userId: userId, presence: jsonEncode(presence.toJson())));
+     });
+@@ -1311,14 +1528,14 @@
+   @override
+   Future storePrevBatch(String prevBatch) async {
+     return runBenchmarked("Store prev batch", () async {
+-      var data = await (db.select(db.clientData)).getSingleOrNull();
++      var data = await (_db.select(_db.clientData)).getSingleOrNull();
+ 
+       if (data == null) {
+         return null;
+       }
+ 
+-      await (db
+-          .into(db.clientData)
++      await (_db
++          .into(_db.clientData)
+           .insertOnConflictUpdate(data.copyWith(prevBatch: Value(prevBatch))));
+     });
+   }
+@@ -1338,8 +1555,8 @@
+               ? Membership.invite
+               : Membership.join;
+ 
+-      await db.transaction(() async {
+-        var existing = await (db.select(db.roomData)
++      await _db.transaction(() async {
++        var existing = await (_db.select(_db.roomData)
+               ..where((tbl) => tbl.roomId.equals(roomId))
+               ..limit(1))
+             .getSingleOrNull();
+@@ -1370,7 +1587,7 @@
+ 
+           var data = RoomDataCompanion.insert(
+               roomId: roomId, content: jsonEncode(content));
+-          await db.into(db.roomData).insertOnConflictUpdate(data);
++          await _db.into(_db.roomData).insertOnConflictUpdate(data);
+         } else if (roomUpdate is JoinedRoomUpdate) {
+           var current = existing.toCompanion(true);
+           final currentRoom =
+@@ -1392,7 +1609,7 @@
+             lastEvent: lastEvent,
+           ).toJson();
+ 
+-          await db.into(db.roomData).insertOnConflictUpdate(
++          await _db.into(_db.roomData).insertOnConflictUpdate(
+               current.copyWith(content: Value(jsonEncode(content))));
+         }
+       });
+@@ -1403,7 +1620,7 @@
+   Future storeSSSSCache(
+       String type, String keyId, String ciphertext, String content) {
+     return runBenchmarked("Store ssss cache", () async {
+-      return db.sSSSCacheData.insertOnConflictUpdate(
++      return _db.sSSSCacheData.insertOnConflictUpdate(
+           SSSSCacheDataCompanion.insert(
+               type: type,
+               keyId: keyId,
+@@ -1415,12 +1632,12 @@
+   @override
+   Future storeSyncFilterId(String syncFilterId) async {
+     return runBenchmarked("store sync filter id", () async {
+-      var existing = await (db.select(db.clientData)
++      var existing = await (_db.select(_db.clientData)
+             ..where((tbl) => tbl.id.equals(0)))
+           .getSingle();
+ 
+       var data = existing.copyWith(syncFilterId: Value(syncFilterId));
+-      await db.into(db.clientData).insertOnConflictUpdate(data);
++      await _db.into(_db.clientData).insertOnConflictUpdate(data);
+     });
+   }
+ 
+@@ -1428,7 +1645,7 @@
+   Future storeUserCrossSigningKey(String userId, String publicKey,
+       String content, bool verified, bool blocked) {
+     return runBenchmarked("Store user cross signing key", () async {
+-      return db.into(db.userCrossSigningKey).insertOnConflictUpdate(
++      return _db.into(_db.userCrossSigningKey).insertOnConflictUpdate(
+           UserCrossSigningKeyCompanion.insert(
+               userId: userId,
+               publicKey: publicKey,
+@@ -1440,7 +1657,7 @@
+   @override
+   Future storeUserDeviceKey(String userId, String deviceId, String content,
+       bool verified, bool blocked, int lastActive) {
+-    return db.into(db.userDeviceKey).insertOnConflictUpdate(
++    return _db.into(_db.userDeviceKey).insertOnConflictUpdate(
+         UserDeviceKeyCompanion.insert(
+             userId: userId,
+             deviceId: deviceId,
+@@ -1454,7 +1671,7 @@
+   @override
+   Future storeUserDeviceKeysInfo(String userId, bool outdated) {
+     return runBenchmarked("Store user device keys info", () async {
+-      return db.into(db.userDeviceKeyInfo).insertOnConflictUpdate(
++      return _db.into(_db.userDeviceKeyInfo).insertOnConflictUpdate(
+           UserDeviceKeyInfoCompanion.insert(
+               userId: userId, outdated: outdated));
+     });
+@@ -1462,8 +1679,262 @@
+ 
+   @override
+   Future<void> transaction(Future<void> Function() action) {
+-    return db.transaction(action);
+-  }
++    if (!isolatedInboundSessions) return _db.transaction(action);
++    return _isolatedTransaction(action);
++  }
++
++  _InboundTransaction? _currentInboundTransaction() {
++    final current = Zone.current[_inboundZone] as _InboundTransaction?;
++    if (current != null &&
++        (!current.active || !identical(current.engine, _db.resolvedEngine))) {
++      throw StateError('Inactive or foreign isolated transaction');
++    }
++    return current;
++  }
++
++  Future<T> _isolatedTransaction<T>(Future<T> Function() action) {
++    final authority = _managedAuthority;
++    if (authority == null) return _isolatedTransactionBody(action, null);
++    final attachment = _managedAttachment;
++    if (attachment == null || !authority.owns(attachment)) {
++      throw StateError('Managed SQLite attachment unavailable');
++    }
++    return authority.runWithAttachment(
++        attachment, () => _isolatedTransactionBody(action, attachment));
++  }
++
++  Future<T> _isolatedTransactionBody<T>(
++      Future<T> Function() action, Object? attachment) async {
++    if (!inboundGenerationUsable)
++      throw StateError('Isolated generation unavailable');
++    final parent = _currentInboundTransaction();
++    if (parent != null && !identical(parent.root.attachment, attachment)) {
++      throw StateError('Foreign managed attachment in savepoint');
++    }
++    if (parent == null) {
++      if (_inboundBusy || !identical(_db.resolvedEngine, _db)) {
++        throw StateError('Unrecognized or concurrent isolated transaction');
++      }
++      _inboundBusy = true;
++      _inboundSettlement = Completer<void>();
++      _inboundEpoch++;
++    } else {
++      if (parent.childActive) throw StateError('Concurrent isolated savepoint');
++      parent.childActive = true;
++    }
++
++    _InboundTransaction? frame;
++    var armed = false;
++    Object? callbackFailure;
++    try {
++      final result = await _db.transaction(() {
++        final current =
++            frame = _InboundTransaction(_db.resolvedEngine, parent, attachment);
++        if (parent == null && attachment != null) {
++          if (!inboundGenerationUsable) {
++            throw StateError('Managed generation lost before transaction');
++          }
++          _managedAuthority!.arm(attachment);
++          armed = true;
++        }
++        return runZoned(() async {
++          try {
++            final value = await action();
++            if (current.childActive) {
++              invalidateInboundGeneration();
++              throw StateError('Unsettled isolated savepoint');
++            }
++            if (current.ownershipChecks.any((owns) => !owns())) {
++              throw StateError('Isolated writer generation changed');
++            }
++            return value;
++          } catch (error) {
++            callbackFailure = error;
++            rethrow;
++          } finally {
++            current.active = false;
++          }
++        }, zoneValues: {_inboundZone: current});
++      }, requireNew: true);
++      if (!inboundGenerationUsable)
++        throw StateError('Isolated generation invalidated');
++      final completed = frame!;
++      if (parent == null) {
++        for (final commit in completed.commits) {
++          commit();
++        }
++      } else {
++        parent.ownershipChecks.addAll(completed.ownershipChecks);
++        parent.commits.addAll(completed.commits);
++        parent.rollbacks.addAll(completed.rollbacks);
++      }
++      return result;
++    } catch (error) {
++      // Drift rethrows the callback error only after successful rollback.
++      // A failed rollback is wrapped; a failed commit is also distinct.
++      if (callbackFailure == null || !identical(error, callbackFailure)) {
++        invalidateInboundGeneration();
++      }
++      for (final rollback in frame?.rollbacks ?? const <void Function()>[]) {
++        rollback();
++      }
++      rethrow;
++    } finally {
++      if (parent == null) {
++        if (armed) _managedAuthority!.settle(attachment!);
++        _inboundBusy = false;
++        _inboundSettlement!.complete();
++        _inboundSettlement = null;
++      } else {
++        parent.childActive = false;
++      }
++    }
++  }
++
++  @override
++  Future<void> stageInboundSession(
++    Object owner,
++    StoredInboundGroupSession candidate, {
++    required bool duplicate,
++    required bool Function() ownsGeneration,
++    required void Function(StoredInboundGroupSession?) onSettled,
++  }) =>
++      _isolatedTransaction(() async {
++        _verifyInboundOwner(owner);
++        final frame = _currentInboundTransaction()!;
++        final identity = (candidate.roomId, candidate.sessionId);
++        if (!frame.root.stagedSessions.add(identity)) {
++          throw StateError(
++              'Duplicate isolated session write in outer transaction');
++        }
++        frame.rollbacks.add(() => frame.root.stagedSessions.remove(identity));
++        frame.ownershipChecks.add(ownsGeneration);
++        frame.rollbacks.add(() => onSettled(null));
++        final table = _db.inboundGroupSession;
++        final inserted = await _db.into(table).insertReturningOrNull(
++              InboundGroupSessionCompanion.insert(
++                roomId: candidate.roomId,
++                sessionId: candidate.sessionId,
++                pickle: candidate.pickle,
++                content: candidate.content,
++                indexes: candidate.indexes,
++                allowedAtIndex: candidate.allowedAtIndex,
++                senderKey: candidate.senderKey,
++                senderClaimedKey: candidate.senderClaimedKeys,
++                uploaded: !duplicate && candidate.uploaded == true,
++              ),
++              onConflict: DoNothing(target: [table.roomId, table.sessionId]),
++            );
++        final selected = inserted == null
++            ? await getInboundGroupSession(
++                candidate.roomId, candidate.sessionId)
++            : null;
++        if (inserted == null && selected == null) {
++          throw StateError('Conflicting isolated row unavailable');
++        }
++        frame.commits.add(() => onSettled(selected ?? candidate));
++      });
++
++  @override
++  Future<void> persistOwnedReplayIndexes(
++    Object owner,
++    String roomId,
++    String sessionId,
++    String indexes, {
++    required bool Function() ownsGeneration,
++    required void Function() onCommitted,
++  }) =>
++      _isolatedTransaction(() async {
++        _verifyInboundOwner(owner);
++        if (!ownsGeneration())
++          throw StateError('Isolated replay generation unavailable');
++        final frame = _currentInboundTransaction()!;
++        frame.ownershipChecks.add(ownsGeneration);
++        frame.rollbacks.add(invalidateInboundGeneration);
++        final table = _db.inboundGroupSession;
++        final count = await (_db.update(table)
++              ..where((row) =>
++                  row.roomId.equals(roomId) & row.sessionId.equals(sessionId)))
++            .write(InboundGroupSessionCompanion(indexes: Value(indexes)));
++        if (count != 1) throw StateError('Owned replay row unavailable');
++        frame.commits.add(onCommitted);
++      });
++
++  @override
++  Future<bool> prepareIsolatedLoginWriter(Object owner) async {
++    if (!inboundUsesLoginLifetime || _closed != null) return false;
++    if (_inboundUsable)
++      return _authWriter == null || identical(_authWriter, owner);
++    if (!_clearedForNextLogin) return false;
++    await _inboundSettlement?.future;
++    await _managedAuthority?.waitForSettlement();
++    if (_closed != null ||
++        !_clearedForNextLogin ||
++        _inboundBusy ||
++        _ownedClear != null) {
++      return false;
++    }
++    final authority = _managedAuthority;
++    final attachment = _managedAttachment;
++    if (authority != null) {
++      if (attachment == null || !authority.owns(attachment)) return false;
++      authority.renew();
++    }
++    _physicalGeneration = Object();
++    _inboundUsable = true;
++    _clearedForNextLogin = false;
++    _loginBinding = null;
++    _inboundOwner = null;
++    _authWriter = null;
++    return true;
++  }
++
++  @override
++  bool resumeIsolatedLoginWriter(
++      Object owner, String user, String device, Uri server) {
++    if (!inboundUsesLoginLifetime ||
++        _inboundUsable ||
++        _clearedForNextLogin ||
++        _closed != null ||
++        _ownedClear != null ||
++        _inboundBusy ||
++        _inboundSettlement != null ||
++        !identical(owner, _authWriter) ||
++        _loginBinding != (user, device, server.toString()) ||
++        !identical(_db.resolvedEngine, _db)) return false;
++    final authority = _managedAuthority;
++    if (authority == null) return false;
++    final attachment = authority.capture();
++    if (!authority.owns(attachment)) return false;
++    authority.renew();
++    _managedAttachment = attachment;
++    _physicalGeneration = Object();
++    _inboundUsable = true;
++    return true;
++  }
++
++  @override
++  bool bindIsolatedLoginWriter(Object owner) {
++    if (!inboundUsesLoginLifetime || !inboundGenerationUsable) return false;
++    _authWriter ??= owner;
++    return identical(_authWriter, owner);
++  }
++
++  @override
++  Future<T> writeIsolatedLogin<T>(
++    Object owner,
++    bool Function() ownsTransition,
++    Future<T> Function() write,
++  ) =>
++      _isolatedTransaction(() async {
++        if (!identical(owner, _authWriter) || !ownsTransition()) {
++          throw StateError('Managed auth transition unavailable');
++        }
++        final frame = _currentInboundTransaction()!;
++        frame.authWrite = true;
++        frame.ownershipChecks.add(ownsTransition);
++        return await write();
++      });
+ 
+   @override
+   Future updateClient(
+@@ -1478,16 +1949,23 @@
+     String? olmAccount,
+     String? oidcClientId,
+   ) async {
++    if (inboundUsesLoginLifetime &&
++        _currentInboundTransaction()?.authWrite != true) {
++      throw StateError('Unowned isolated credential write');
++    }
+     return runBenchmarked("Update client", () async {
+-      var existing = await (db.select(db.clientData)
++      var existing = await (_db.select(_db.clientData)
+             ..where((tbl) => tbl.id.equals(0)))
+           .getSingleOrNull();
+ 
+       if (existing == null) {
+         return;
+       }
+-
+-      await db.into(db.clientData).insertOnConflictUpdate(
++      if (inboundUsesLoginLifetime && existing.name != clientName) {
++        throw StateError('Managed client store binding mismatch');
++      }
++
++      await _db.into(_db.clientData).insertOnConflictUpdate(
+           ClientDataCompanion.insert(
+               id: const Value(0),
+               name: existing.name,
+@@ -1507,22 +1985,23 @@
+   @override
+   Future updateClientKeys(String olmAccount) async {
+     return runBenchmarked("Update client keys", () async {
+-      var existing = await (db.select(db.clientData)
++      var existing = await (_db.select(_db.clientData)
+             ..where((tbl) => tbl.id.equals(0)))
+           .getSingle();
+ 
+       var data = existing.copyWith(olmAccount: Value(olmAccount));
+-      await db.into(db.clientData).insertOnConflictUpdate(data);
++      await _db.into(_db.clientData).insertOnConflictUpdate(data);
+     });
+   }
+ 
+   @override
+   Future updateInboundGroupSessionAllowedAtIndex(
+       String allowedAtIndex, String roomId, String sessionId) async {
++    _refuseLegacyInboundWrite();
+     return runBenchmarked("update inbound group session allowed at index",
+         () async {
+-      await db.transaction(() async {
+-        var data = await (db.select(db.inboundGroupSession)
++      await _db.transaction(() async {
++        var data = await (_db.select(_db.inboundGroupSession)
+               ..where((tbl) =>
+                   tbl.roomId.equals(roomId) & tbl.sessionId.equals(sessionId))
+               ..limit(1))
+@@ -1534,7 +2013,7 @@
+           return;
+         }
+ 
+-        await db.into(db.inboundGroupSession).insertOnConflictUpdate(
++        await _db.into(_db.inboundGroupSession).insertOnConflictUpdate(
+             data.copyWith(allowedAtIndex: allowedAtIndex));
+       });
+     });
+@@ -1543,9 +2022,10 @@
+   @override
+   Future updateInboundGroupSessionIndexes(
+       String indexes, String roomId, String sessionId) async {
++    _refuseLegacyInboundWrite();
+     return runBenchmarked("Update inbound group session indexes", () async {
+-      await db.transaction(() async {
+-        var data = await (db.select(db.inboundGroupSession)
++      await _db.transaction(() async {
++        var data = await (_db.select(_db.inboundGroupSession)
+               ..where((tbl) =>
+                   tbl.roomId.equals(roomId) & tbl.sessionId.equals(sessionId))
+               ..limit(1))
+@@ -1557,8 +2037,8 @@
+           return;
+         }
+ 
+-        await db
+-            .into(db.inboundGroupSession)
++        await _db
++            .into(_db.inboundGroupSession)
+             .insertOnConflictUpdate(data.copyWith(indexes: indexes));
+       });
+     });
+@@ -1567,7 +2047,7 @@
+   @override
+   Future<CachedProfileInformation?> getUserProfile(String userId) {
+     return runBenchmarked("Get user profile", () async {
+-      var data = await (db.select(db.cachedProfileData)
++      var data = await (_db.select(_db.cachedProfileData)
+             ..where((tbl) => tbl.userId.equals(userId))
+             ..limit(1))
+           .getSingleOrNull();
+@@ -1597,7 +2077,7 @@
+   Future<void> storeUserProfile(
+       String userId, CachedProfileInformation profile) {
+     return runBenchmarked("Store user profile", () {
+-      return db.into(db.cachedProfileData).insertOnConflictUpdate(
++      return _db.into(_db.cachedProfileData).insertOnConflictUpdate(
+           CachedProfileDataCompanion.insert(
+               userId: userId, content: jsonEncode(profile.toJson())));
+     });
+@@ -1611,8 +2091,8 @@
+ 
+   @override
+   Future storeRoomAccountData(String roomId, BasicEvent event) async {
+-    await db.transaction(() async {
+-      await db.into(db.roomAccountData).insertOnConflictUpdate(
++    await _db.transaction(() async {
++      await _db.into(_db.roomAccountData).insertOnConflictUpdate(
+           RoomAccountDataCompanion.insert(
+               roomId: roomId,
+               type: event.type,
+@@ -1625,8 +2105,8 @@
+       String cacheKey, Map<String, Object?> object) async {
+     var time = DateTime.now();
+ 
+-    await db.transaction(() async {
+-      await db.into(db.customCacheData).insertOnConflictUpdate(
++    await _db.transaction(() async {
++      await _db.into(_db.customCacheData).insertOnConflictUpdate(
+           CustomCacheDataCompanion.insert(
+               key: cacheKey, content: jsonEncode(object), savedAt: time));
+     });
+@@ -1635,7 +2115,7 @@
+   @override
+   Future<({Map<String, Object?> content, DateTime savedAt})?>
+       getCustomCacheObject(String cacheKey) async {
+-    var data = await (db.select(db.customCacheData)
++    var data = await (_db.select(_db.customCacheData)
+           ..where((tbl) => tbl.key.equals(cacheKey))
+           ..limit(1))
+         .getSingleOrNull();
+@@ -1651,8 +2131,8 @@
+   @override
+   Future<void> storeLatestReceiptState(
+       String roomId, LatestReceiptState receiptState) async {
+-    await db.transaction(() async {
+-      await db.into(db.readReceiptStateData).insertOnConflictUpdate(
++    await _db.transaction(() async {
++      await _db.into(_db.readReceiptStateData).insertOnConflictUpdate(
+           ReadReceiptStateDataCompanion.insert(
+               roomId: roomId, content: jsonEncode(receiptState.toJson())));
+     });
+--- a/adapter/pubspec.yaml
++++ b/adapter/pubspec.yaml
+@@ -13,9 +13,7 @@
+   flutter:
+     sdk: flutter
+   matrix:
+-    git: 
+-      url: https://github.com/commetchat/matrix-dart-sdk.git
+-      ref: upstream-v6.1.1
++    path: ../sdk
+   path: ^1.9.0
+   path_provider: ^2.1.3
+ 
+--- /dev/null
++++ b/adapter/test/managed_inbound_writer_test.dart
+@@ -0,0 +1,216 @@
++import 'package:drift/native.dart';
++import 'package:matrix_dart_sdk_drift_db/managed_inbound_writer_authority.dart';
++import 'package:matrix_dart_sdk_drift_db/matrix_dart_sdk_drift_db.dart';
++import 'package:matrix/encryption/utils/stored_inbound_group_session.dart';
++import 'package:test/test.dart';
++
++class _Authority implements ManagedInboundWriterAuthority {
++  Object attachment = Object();
++  bool revoked = false;
++  bool armed = false;
++  int arms = 0;
++  int settlements = 0;
++
++  @override
++  Object capture() => attachment;
++
++  @override
++  bool owns(Object value) => identical(value, attachment);
++
++  @override
++  T runWithAttachment<T>(Object value, T Function() body) {
++    if (!owns(value)) throw StateError('foreign attachment');
++    return body();
++  }
++
++  @override
++  void arm(Object value) {
++    if (!owns(value) || revoked || armed) throw StateError('cannot arm');
++    armed = true;
++    arms++;
++  }
++
++  @override
++  void settle(Object value) {
++    if (!owns(value) || !armed) throw StateError('cannot settle');
++    armed = false;
++    settlements++;
++  }
++
++  @override
++  void revoke() => revoked = true;
++
++  @override
++  void renew() {
++    if (armed) throw StateError('unsettled');
++    revoked = false;
++  }
++
++  @override
++  Future<void> waitForSettlement() async {
++    if (armed) throw StateError('unsettled');
++  }
++}
++
++void main() {
++  test('distinct inbound keys settle together in one sync transaction',
++      () async {
++    final authority = _Authority();
++    final database = await MatrixSdkDriftDatabase.initManaged(
++      NativeDatabase.memory(),
++      'test-client',
++      authority,
++    );
++    final owner = Object();
++    expect(database.bindInboundOwner(owner), isTrue);
++    StoredInboundGroupSession row(String session) => StoredInboundGroupSession(
++          roomId: '!room:example.org',
++          sessionId: session,
++          pickle: 'pickle',
++          content: '{}',
++          indexes: '{}',
++          allowedAtIndex: '{}',
++          senderKey: 'sender',
++          senderClaimedKeys: '{}',
++        );
++    final settled = <String>[];
++    await database.transaction(() async {
++      for (final session in ['first', 'second']) {
++        await database.stageInboundSession(
++          owner,
++          row(session),
++          duplicate: false,
++          ownsGeneration: () => true,
++          onSettled: (stored) {
++            if (stored != null) settled.add(stored.sessionId);
++          },
++        );
++      }
++    });
++    expect(settled, ['first', 'second']);
++    expect(await database.getInboundGroupSession('!room:example.org', 'first'),
++        isNotNull);
++    expect(await database.getInboundGroupSession('!room:example.org', 'second'),
++        isNotNull);
++    await database.close();
++  });
++
++  test('same login renews only after a new physical attachment is captured',
++      () async {
++    final authority = _Authority();
++    final database = await MatrixSdkDriftDatabase.initManaged(
++      NativeDatabase.memory(),
++      'test-client',
++      authority,
++    );
++    final owner = Object();
++    expect(database.bindIsolatedLoginWriter(owner), isTrue);
++    final server = Uri.https('example.org');
++    expect(database.acceptsIsolatedLogin('@first:example.org', 'FIRST', server),
++        isTrue);
++    final prior = database.inboundPhysicalGeneration;
++    database.invalidateInboundGeneration();
++    authority.attachment = Object();
++    expect(
++        database.resumeIsolatedLoginWriter(
++            owner, '@other:example.org', 'FIRST', server),
++        isFalse);
++    expect(
++        database.resumeIsolatedLoginWriter(
++            owner, '@first:example.org', 'FIRST', server),
++        isTrue);
++    expect(database.inboundPhysicalGeneration, isNot(same(prior)));
++    expect(database.inboundGenerationUsable, isTrue);
++    await database.close();
++  });
++
++  test('managed auth write, clear and same-client fresh login', () async {
++    final authority = _Authority();
++    final database = await MatrixSdkDriftDatabase.initManaged(
++      NativeDatabase.memory(),
++      'test-client',
++      authority,
++    );
++    final owner = Object();
++    expect(await database.prepareIsolatedLoginWriter(owner), isTrue);
++    expect(database.bindIsolatedLoginWriter(owner), isTrue);
++    final originalGeneration = database.inboundPhysicalGeneration;
++    await database.writeIsolatedLogin(owner, () => true, () async {
++      await database.insertClient(
++        'test-client',
++        'https://example.org',
++        'token',
++        null,
++        null,
++        '@first:example.org',
++        'FIRST',
++        'First',
++        null,
++        null,
++        null,
++      );
++    });
++    expect((await database.getClient('test-client'))?['user_id'],
++        '@first:example.org');
++    expect(authority.arms, 1);
++    expect(authority.settlements, 1);
++
++    await database.clearIsolatedLogin(owner, () => true);
++    expect(authority.revoked, isTrue);
++    expect(database.inboundGenerationUsable, isFalse);
++    expect(await database.prepareIsolatedLoginWriter(owner), isTrue);
++    expect(database.bindIsolatedLoginWriter(owner), isTrue);
++    expect(database.inboundPhysicalGeneration, isNot(same(originalGeneration)));
++    expect(
++        database.acceptsIsolatedLogin(
++            '@second:example.org', 'SECOND', Uri.https('example.org')),
++        isTrue);
++    await database.writeIsolatedLogin(owner, () => true, () async {
++      await database.insertClient(
++        'test-client',
++        'https://example.org',
++        'token-2',
++        null,
++        null,
++        '@second:example.org',
++        'SECOND',
++        'Second',
++        null,
++        null,
++        null,
++      );
++    });
++    expect((await database.getClient('test-client'))?['user_id'],
++        '@second:example.org');
++    expect(authority.arms, authority.settlements);
++    await database.close();
++  });
++
++  test('failed replay write retires generation without completion', () async {
++    final authority = _Authority();
++    final database = await MatrixSdkDriftDatabase.initManaged(
++      NativeDatabase.memory(),
++      'test-client',
++      authority,
++    );
++    final owner = Object();
++    expect(database.bindInboundOwner(owner), isTrue);
++    var committed = false;
++    await expectLater(
++      database.persistOwnedReplayIndexes(
++        owner,
++        '!missing:example.org',
++        'missing',
++        '{}',
++        ownsGeneration: () => true,
++        onCommitted: () => committed = true,
++      ),
++      throwsStateError,
++    );
++    expect(committed, isFalse);
++    expect(database.inboundGenerationUsable, isFalse);
++    expect(authority.revoked, isTrue);
++    expect(authority.arms, authority.settlements);
++    await database.close();
++  });
++}

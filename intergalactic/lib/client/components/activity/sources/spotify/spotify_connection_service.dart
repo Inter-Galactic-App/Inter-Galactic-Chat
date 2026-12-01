@@ -1,3 +1,4 @@
+import 'package:intergalactic/client/components/activity/sources/spotify/spotify_secure_token_store.dart';
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -12,6 +13,7 @@ enum SpotifyConnectionState {
   disconnected,
   connecting,
   connected,
+  authorizationSaved,
   cancelled,
   notConfigured,
   failed,
@@ -26,6 +28,8 @@ class SpotifyConnectionStatus {
 
   bool get isBusy => state == SpotifyConnectionState.connecting;
   bool get isConnected => state == SpotifyConnectionState.connected;
+  bool get hasAuthorization =>
+      isConnected || state == SpotifyConnectionState.authorizationSaved;
 }
 
 class SpotifyConnectionService {
@@ -36,11 +40,16 @@ class SpotifyConnectionService {
     SpotifyPkceAuth? pkceAuth,
     SpotifyAccountsClient? accountsClient,
     SpotifyApiClient? apiClient,
+    Object? Function()? contextKey,
+    Future<String> Function(SpotifyAuthRequest, SpotifyAuthConfig)?
+    authenticate,
   }) : _authConfigProvider =
            authConfigProvider ??
            (() =>
                authConfig ??
                const SpotifyAuthConfig(clientId: '', redirectUri: '')),
+       _contextKey = contextKey ?? (() => null),
+       _authenticate = authenticate ?? _authenticateNative,
        _tokenStore = tokenStore,
        _pkceAuth = pkceAuth ?? const SpotifyPkceAuth(),
        _accountsClient = accountsClient ?? SpotifyAccountsClient(),
@@ -54,13 +63,58 @@ class SpotifyConnectionService {
   final StreamController<SpotifyConnectionStatus> _controller =
       StreamController.broadcast();
   bool _disposed = false;
+  int _generation = 0;
+  int _statusRevision = 0;
+  final Object? Function() _contextKey;
+  final Future<String> Function(SpotifyAuthRequest, SpotifyAuthConfig)
+  _authenticate;
+
+  bool _current(int generation, Object? context, SpotifyAuthConfig config) {
+    final now = authConfig;
+    return !_disposed &&
+        generation == _generation &&
+        context == _contextKey() &&
+        config.clientId == now.clientId &&
+        config.redirectUri == now.redirectUri &&
+        config.scopes.join(' ') == now.scopes.join(' ');
+  }
+
+  void invalidate() {
+    _generation++;
+    _setStatus(
+      const SpotifyConnectionStatus(state: SpotifyConnectionState.disconnected),
+    );
+  }
+
+  static Future<String> _authenticateNative(
+    SpotifyAuthRequest request,
+    SpotifyAuthConfig config,
+  ) => FlutterWebAuth2.authenticate(
+    url: request.uri.toString(),
+    callbackUrlScheme: _callbackUrlScheme(config.redirectUri),
+    options: const FlutterWebAuth2Options(useWebview: false),
+  );
 
   SpotifyConnectionStatus _status = const SpotifyConnectionStatus(
     state: SpotifyConnectionState.disconnected,
   );
 
   Stream<SpotifyConnectionStatus> get onStatusChanged => _controller.stream;
-  SpotifyConnectionStatus get status => _status;
+  Object? _statusContext;
+  Object? _statusRegistration;
+  Object get _registration => (
+    authConfig.clientId,
+    authConfig.redirectUri,
+    authConfig.scopes.join(' '),
+  );
+  SpotifyConnectionStatus get status =>
+      !_disposed &&
+          _statusContext == _contextKey() &&
+          _statusRegistration == _registration
+      ? _status
+      : const SpotifyConnectionStatus(
+          state: SpotifyConnectionState.disconnected,
+        );
   SpotifyAuthConfig get authConfig => _authConfigProvider();
 
   Future<void> dispose() async {
@@ -69,11 +123,118 @@ class SpotifyConnectionService {
     }
 
     _disposed = true;
+    _generation++;
     await _controller.close();
   }
 
-  Future<SpotifyConnectionStatus> refreshStatus() async {
+  /// Restore only local credential presence after account binding is ready.
+  /// This does not refresh tokens, probe a provider or claim playback access.
+  Future<SpotifyConnectionStatus> restoreSavedAuthorization() async {
+    if (_disposed || status.isBusy) return status;
     final config = authConfig;
+    final context = _contextKey();
+    final generation = _generation;
+    final statusRevision = _statusRevision;
+    final store = captureSpotifyTokenStore(_tokenStore);
+    bool current() => _current(generation, context, config);
+    if (!config.isConfigured)
+      return _setStatus(
+        const SpotifyConnectionStatus(
+          state: SpotifyConnectionState.notConfigured,
+          message: 'Spotify app configuration is missing.',
+        ),
+      );
+    try {
+      final tokens = await store.read();
+      if (!current() || statusRevision != _statusRevision) return status;
+      if (tokens == null)
+        return _setStatus(
+          const SpotifyConnectionStatus(
+            state: SpotifyConnectionState.disconnected,
+          ),
+        );
+      if (tokens.isExpired &&
+          (tokens.refreshToken == null || tokens.refreshToken!.isEmpty))
+        return _reconnectRequired();
+      return _setStatus(
+        const SpotifyConnectionStatus(
+          state: SpotifyConnectionState.authorizationSaved,
+          message:
+              'Spotify authorization is saved on this device. Playback availability has not been checked.',
+        ),
+      );
+    } catch (_) {
+      if (!current() || statusRevision != _statusRevision) return status;
+      return _setStatus(
+        const SpotifyConnectionStatus(
+          state: SpotifyConnectionState.failed,
+          message: 'Spotify connection could not be read on this device.',
+        ),
+      );
+    }
+  }
+
+  /// Reuse evidence from the existing consented poller; never add a duplicate
+  /// provider request. The caller fences its captured account before delivery.
+  Future<void> observePlayback(SpotifyPlaybackSnapshot playback) async {
+    if (_disposed || status.isBusy || !authConfig.isConfigured) return;
+    final config = authConfig;
+    final context = _contextKey();
+    final generation = _generation;
+    bool current() => _current(generation, context, config);
+    switch (playback.state) {
+      case SpotifyPlaybackState.unauthorized:
+      case SpotifyPlaybackState.tokenExpired:
+        await _clearTokensAndRequireReconnect(
+          captureSpotifyTokenStore(_tokenStore),
+          current,
+        );
+        return;
+      case SpotifyPlaybackState.notConnected:
+        _setStatus(
+          const SpotifyConnectionStatus(
+            state: SpotifyConnectionState.disconnected,
+            message: 'Connect Spotify to show playback activity.',
+          ),
+        );
+        return;
+      case SpotifyPlaybackState.unavailable:
+      case SpotifyPlaybackState.rateLimited:
+      case SpotifyPlaybackState.error:
+        _setStatus(
+          SpotifyConnectionStatus(
+            state: SpotifyConnectionState.authorizationSaved,
+            message: playback.state == SpotifyPlaybackState.rateLimited
+                ? 'Spotify authorization is saved. Playback is rate limited; try again later.'
+                : 'Spotify authorization is saved. Playback is currently unavailable for this account.',
+          ),
+        );
+        return;
+      case SpotifyPlaybackState.playing:
+      case SpotifyPlaybackState.paused:
+      case SpotifyPlaybackState.privateSession:
+      case SpotifyPlaybackState.deviceAvailable:
+      case SpotifyPlaybackState.noActiveDevice:
+        _setStatus(
+          const SpotifyConnectionStatus(
+            state: SpotifyConnectionState.connected,
+            message: 'Spotify connection is active on this device.',
+          ),
+        );
+    }
+  }
+
+  Future<SpotifyConnectionStatus> refreshStatus() async {
+    if (_disposed)
+      return const SpotifyConnectionStatus(
+        state: SpotifyConnectionState.disconnected,
+      );
+    final config = authConfig;
+    final context = _contextKey();
+    final generation = _generation;
+    final store = captureSpotifyTokenStore(_tokenStore);
+    bool current() => _current(generation, context, config);
+
     if (!config.isConfigured) {
       return _setStatus(
         const SpotifyConnectionStatus(
@@ -85,8 +246,10 @@ class SpotifyConnectionService {
 
     SpotifyTokenSet? tokens;
     try {
-      tokens = await _tokenStore.read();
+      tokens = await store.read();
+      if (!current()) return status;
     } catch (error, stackTrace) {
+      if (!current()) return status;
       Log.onError(
         error,
         stackTrace,
@@ -100,6 +263,7 @@ class SpotifyConnectionService {
       );
     }
 
+    if (!current()) return status;
     if (tokens == null) {
       if (_status.state == SpotifyConnectionState.reconnectRequired) {
         return _status;
@@ -114,7 +278,7 @@ class SpotifyConnectionService {
     if (tokens.isExpired) {
       final refreshToken = tokens.refreshToken;
       if (refreshToken == null || refreshToken.isEmpty) {
-        return await _clearTokensAndRequireReconnect();
+        return await _clearTokensAndRequireReconnect(store, current);
       }
 
       try {
@@ -123,10 +287,13 @@ class SpotifyConnectionService {
           refreshToken: refreshToken,
           previousScopes: tokens.scopes,
         );
-        await _tokenStore.write(tokens);
+        if (!current()) return status;
+        await store.write(tokens);
+        if (!current()) return status;
       } on SpotifyAuthException catch (error) {
+        if (!current()) return status;
         if (error.isInvalidGrant) {
-          return await _clearTokensAndRequireReconnect();
+          return await _clearTokensAndRequireReconnect(store, current);
         }
         return _setStatus(
           const SpotifyConnectionStatus(
@@ -136,6 +303,7 @@ class SpotifyConnectionService {
           ),
         );
       } catch (_) {
+        if (!current()) return status;
         return _setStatus(
           const SpotifyConnectionStatus(
             state: SpotifyConnectionState.failed,
@@ -150,6 +318,7 @@ class SpotifyConnectionService {
     try {
       playback = await _apiClient.getCurrentPlayback(tokens.accessToken);
     } catch (_) {
+      if (!current()) return status;
       // A transport failure says nothing about the authorization, so it must
       // not clear the token store the way an unauthorized answer below does.
       // It must also not escape: main.dart drives refreshStatus through an
@@ -162,12 +331,15 @@ class SpotifyConnectionService {
         ),
       );
     }
+    if (!current()) return status;
     if (playback.state == SpotifyPlaybackState.unauthorized ||
         playback.state == SpotifyPlaybackState.tokenExpired) {
-      return await _clearTokensAndRequireReconnect();
+      return await _clearTokensAndRequireReconnect(store, current);
     }
 
-    if (playback.state == SpotifyPlaybackState.error) {
+    if (playback.state == SpotifyPlaybackState.error ||
+        playback.state == SpotifyPlaybackState.rateLimited ||
+        playback.state == SpotifyPlaybackState.unavailable) {
       // SpotifyApiClient contains its own transport and decode failures and
       // reports them as `error` rather than throwing, so reaching here means
       // the check did not complete. Falling through to `connected` announced
@@ -195,15 +367,16 @@ class SpotifyConnectionService {
   /// the clear can fail. It used to escape `refreshStatus`, which main.dart
   /// drives through an unawaited call - so a failed clear became an unhandled
   /// asynchronous error at startup and left the status stale.
-  Future<SpotifyConnectionStatus> _clearTokensAndRequireReconnect() async {
+  Future<SpotifyConnectionStatus> _clearTokensAndRequireReconnect(
+    SpotifyTokenStore store,
+    bool Function() current,
+  ) async {
+    if (!current()) return status;
     try {
-      await _tokenStore.clear();
-    } catch (error, stackTrace) {
-      Log.onError(
-        error,
-        stackTrace,
-        content: 'Could not clear the stored Spotify credentials.',
-      );
+      await store.clear();
+      if (!current()) return status;
+    } catch (_) {
+      if (!current()) return status;
       return _setStatus(
         const SpotifyConnectionStatus(
           state: SpotifyConnectionState.failed,
@@ -225,7 +398,13 @@ class SpotifyConnectionService {
   }
 
   Future<SpotifyConnectionStatus> connect() async {
+    if (_disposed || status.isBusy) return status;
     final config = authConfig;
+    final context = _contextKey();
+    final generation = ++_generation;
+    final store = captureSpotifyTokenStore(_tokenStore);
+    bool current() => _current(generation, context, config);
+
     if (!config.isConfigured) {
       return _setStatus(
         const SpotifyConnectionStatus(
@@ -245,19 +424,28 @@ class SpotifyConnectionService {
     final request = _pkceAuth.createAuthorizationRequest(config);
 
     try {
-      final result = await FlutterWebAuth2.authenticate(
-        url: request.uri.toString(),
-        callbackUrlScheme: _callbackUrlScheme(config.redirectUri),
-        options: const FlutterWebAuth2Options(useWebview: false),
-      );
+      final result = await _authenticate(request, config);
+      if (!current()) return status;
 
       final callback = Uri.parse(result);
+      final expected = Uri.parse(config.redirectUri);
+      if (callback.scheme != expected.scheme ||
+          callback.authority != expected.authority ||
+          callback.path != expected.path ||
+          callback.hasFragment ||
+          callback.queryParametersAll.values.any(
+            (values) => values.length != 1,
+          )) {
+        throw StateError(
+          'Spotify callback did not match the registered redirect.',
+        );
+      }
       final error = callback.queryParameters['error'];
       if (error != null && error.isNotEmpty) {
         return _setStatus(
           SpotifyConnectionStatus(
             state: SpotifyConnectionState.failed,
-            message: 'Spotify authorization failed: $error',
+            message: 'Spotify authorization was not completed.',
           ),
         );
       }
@@ -288,7 +476,9 @@ class SpotifyConnectionService {
         codeVerifier: request.pkce.verifier,
       );
 
-      await _tokenStore.write(tokens);
+      if (!current()) return status;
+      await store.write(tokens);
+      if (!current()) return status;
       return _setStatus(
         const SpotifyConnectionStatus(
           state: SpotifyConnectionState.connected,
@@ -296,6 +486,7 @@ class SpotifyConnectionService {
         ),
       );
     } catch (error) {
+      if (!current()) return status;
       if (error is PlatformException && error.code == 'CANCELED') {
         return _setStatus(
           const SpotifyConnectionStatus(
@@ -308,23 +499,46 @@ class SpotifyConnectionService {
       return _setStatus(
         SpotifyConnectionStatus(
           state: SpotifyConnectionState.failed,
-          message: error.toString(),
+          message: 'Spotify sign in could not be completed. Try again.',
         ),
       );
     }
   }
 
-  Future<void> disconnect() async {
-    await _tokenStore.clear();
+  Future<void> disconnect({SpotifyTokenStore? capturedStore}) async {
+    _generation++;
+    final generation = _generation;
+    final context = _contextKey();
+    final store = capturedStore ?? captureSpotifyTokenStore(_tokenStore);
     _setStatus(
       const SpotifyConnectionStatus(
         state: SpotifyConnectionState.disconnected,
-        message: 'Spotify disconnected.',
+        message: 'Spotify activity is disconnected.',
       ),
     );
+    try {
+      if (store is AccountSpotifyTokenStore) {
+        await store.revoke();
+      } else {
+        await store.clear();
+      }
+    } catch (_) {
+      if (_disposed || generation != _generation || context != _contextKey())
+        return;
+      _setStatus(
+        const SpotifyConnectionStatus(
+          state: SpotifyConnectionState.failed,
+          message:
+              'Spotify activity stopped, but saved credentials could not be removed. Retry disconnecting.',
+        ),
+      );
+    }
   }
 
   SpotifyConnectionStatus _setStatus(SpotifyConnectionStatus status) {
+    _statusRevision++;
+    _statusContext = _contextKey();
+    _statusRegistration = _registration;
     _status = status;
     if (!_disposed && !_controller.isClosed) {
       _controller.add(status);
@@ -332,7 +546,7 @@ class SpotifyConnectionService {
     return status;
   }
 
-  String _callbackUrlScheme(String redirectUri) {
+  static String _callbackUrlScheme(String redirectUri) {
     final uri = Uri.parse(redirectUri);
     if ((uri.scheme == 'http' || uri.scheme == 'https') &&
         uri.host.isNotEmpty) {

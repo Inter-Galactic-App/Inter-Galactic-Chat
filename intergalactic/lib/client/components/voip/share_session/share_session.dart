@@ -854,11 +854,17 @@ class ShareSession {
     final nativeCrashGuard = _usesNativeWindowsSharedAudio
         ? await _recordNativeSharedAudioAction()
         : null;
+    if (nativeCrashGuard != null) {
+      _recordNativeAudioBreadcrumb('start_begin');
+    }
 
     late final SharedAudioStatus status;
     try {
       status = await sharedAudioSource.start();
     } catch (error, stackTrace) {
+      if (nativeCrashGuard != null) {
+        _recordNativeAudioBreadcrumb('start_error');
+      }
       await nativeCrashGuard?.clear();
       Log.onError(
         error,
@@ -880,6 +886,9 @@ class ShareSession {
       _nativeSharedAudioCrashGuard = nativeCrashGuard;
     } else {
       await nativeCrashGuard?.clear();
+    }
+    if (nativeCrashGuard != null) {
+      _recordNativeAudioBreadcrumb('start_result', status.state);
     }
 
     // Emitted for success as well as failure. A capture that starts cleanly
@@ -1028,6 +1037,8 @@ class ShareSession {
   /// evidence.
   Future<void> stop() async {
     lifecycle = ShareSessionLifecycle.stopping;
+    final captureWasGuarded = _nativeSharedAudioCrashGuard != null;
+    if (captureWasGuarded) _recordNativeAudioBreadcrumb('stop_begin');
     final status = await sharedAudioSource.stop();
     try {
       await sharedAudioSource.dispose();
@@ -1041,8 +1052,29 @@ class ShareSession {
       await _nativeSharedAudioCrashGuard?.clear();
       _nativeSharedAudioCrashGuard = null;
       lifecycle = ShareSessionLifecycle.stopped;
+      if (captureWasGuarded) {
+        _recordNativeAudioBreadcrumb('stop_result', status.state);
+      }
       Log.i('Shared audio stop: ${_audioEvidenceLine(status)}');
     }
+  }
+
+  void _recordNativeAudioBreadcrumb(String phase, [SharedAudioState? state]) {
+    // The default release logger persists warnings and errors only. These
+    // sparse transition events distinguish a failed start from an exit during
+    // working capture, without recording titles, process IDs, or media.
+    Log.add(
+      LogEntry(
+        LogType.info,
+        'Windows shared audio phase=$phase target=${target.type.name} '
+        'route=${sharedAudioSource.mode.name}'
+        '${state == null ? "" : " state=${state.name}"}',
+        category: LogCategory.webrtc,
+        source: 'windows-shared-audio-guard',
+      ),
+      forcePersist: true,
+      flush: true,
+    );
   }
 
   /// One redacted line carrying everything a live smoke has to record.

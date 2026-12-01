@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
 import 'package:intergalactic/client/client.dart';
 import 'package:intergalactic/client/components/push_notification/modifiers/coalesce_photo_stack.dart';
 import 'package:intergalactic/client/components/push_notification/modifiers/linux_notification_formatting.dart';
@@ -7,7 +9,6 @@ import 'package:intergalactic/client/components/push_notification/modifiers/noti
 import 'package:intergalactic/client/components/push_notification/modifiers/hide_content.dart';
 import 'package:intergalactic/client/components/push_notification/modifiers/room_notification_snooze.dart';
 import 'package:intergalactic/client/components/push_notification/modifiers/suppress_active_room.dart';
-import 'package:intergalactic/client/components/push_notification/modifiers/suppress_extension_delivered.dart';
 import 'package:intergalactic/client/components/push_notification/modifiers/suppress_other_device_active.dart';
 import 'package:intergalactic/client/components/push_notification/notification_companion_controller.dart';
 import 'package:intergalactic/client/components/push_notification/notification_content.dart';
@@ -36,6 +37,8 @@ String? notificationMediaModifierDiagnostic({
 
 class NotificationManager {
   static Notifier? _notifier;
+  static final Map<(String, String), Future<void>> _iosMessageTails = {};
+  static const Duration _iosMessageWaitLimit = Duration(seconds: 12);
 
   static Notifier? get notifier => _notifier;
 
@@ -73,13 +76,6 @@ class NotificationManager {
     addModifier(NotificationModifierSuppressActiveRoom());
     if (BuildConfig.ANDROID) {
       addModifier(NotificationModifierSuppressOtherActiveDevice());
-    }
-    if (PlatformUtils.isIOS) {
-      addModifier(
-        NotificationModifierSuppressExtensionDelivered(
-          deliveredEventIds: IosNotifier.deliveredRemoteEventIds,
-        ),
-      );
     }
 
     // After the suppression modifiers, so a photo that would not have been
@@ -208,8 +204,96 @@ class NotificationManager {
   static Future<void> notify(
     NotificationContent notification, {
     bool forceShow = false,
+    @visibleForTesting Notifier? notifierOverride,
+    @visibleForTesting Duration? decisionTimeoutOverride,
+  }) => _notifyWithBudget(
+    notification,
+    forceShow: forceShow,
+    notifierOverride: notifierOverride,
+    waitLimit: decisionTimeoutOverride ?? _iosMessageWaitLimit,
+    clock: Stopwatch()..start(),
+  );
+
+  static Future<void> _notifyWithBudget(
+    NotificationContent notification, {
+    required bool forceShow,
+    required Notifier? notifierOverride,
+    required Duration waitLimit,
+    required Stopwatch clock,
   }) async {
-    if (_notifier == null) {
+    final selectedNotifier = notifierOverride ?? _notifier;
+    Future<void> dispatch() => _notifyNow(
+      notification,
+      forceShow: forceShow,
+      selectedNotifier: selectedNotifier,
+    );
+    if (notification is MessageNotificationContent &&
+        selectedNotifier is IosNotifier) {
+      final remaining = waitLimit - clock.elapsed;
+      if (remaining <= Duration.zero) {
+        Log.w(
+          'iOS message decision deadline elapsed; keeping remote fallback',
+          category: LogCategory.notifications,
+          source: 'notification-manager',
+        );
+        return;
+      }
+      final key = (notification.clientId, notification.roomId);
+      final active = _iosMessageTails[key];
+      if (active != null) {
+        var completed = true;
+        await active.timeout(
+          remaining,
+          onTimeout: () {
+            completed = false;
+          },
+        );
+        if (!completed) {
+          Log.w(
+            'iOS message route remains unsettled; keeping remote fallback',
+            category: LogCategory.notifications,
+            source: 'notification-manager',
+          );
+          return;
+        }
+        return _notifyWithBudget(
+          notification,
+          forceShow: forceShow,
+          notifierOverride: notifierOverride,
+          waitLimit: waitLimit,
+          clock: clock,
+        );
+      }
+      final current = dispatch();
+      late final Future<void> settled;
+      settled = current
+          .then<void>((_) {}, onError: (Object _, StackTrace __) {})
+          .whenComplete(() {
+            if (identical(_iosMessageTails[key], settled)) {
+              _iosMessageTails.remove(key);
+            }
+          });
+      _iosMessageTails[key] = settled;
+      return current.timeout(
+        remaining,
+        onTimeout: () {
+          Log.w(
+            'iOS message dispatch remains unsettled; route held',
+            category: LogCategory.notifications,
+            source: 'notification-manager',
+          );
+        },
+      );
+    }
+    return dispatch();
+  }
+
+  static Future<void> _notifyNow(
+    NotificationContent notification, {
+    required bool forceShow,
+    required Notifier? selectedNotifier,
+  }) async {
+    if (selectedNotifier == null) {
       Log.e("Failed to show notification, notifier has not been initialzied");
       return;
     }
@@ -223,13 +307,23 @@ class NotificationManager {
       return;
     }
 
+    if (!forceShow &&
+        content is MessageNotificationContent &&
+        selectedNotifier is IosNotifier &&
+        await IosNotifier.hasRenderedRemoteMessage(
+          clientId: content.clientId,
+          roomId: content.roomId,
+          eventId: content.eventId,
+        )) {
+      // A rendered NSE alert must not open or extend a local photo stack.
+      return;
+    }
+
     for (var modifier in _modifiers) {
       Log.d("Processing modifier: $modifier");
       if (forceShow) {
         if (modifier is NotificationModifierSuppressActiveRoom) continue;
         if (modifier is NotificationModifierSuppressOtherActiveDevice) continue;
-        if (modifier is NotificationModifierSuppressExtensionDelivered)
-          continue;
       }
 
       content = await modifier.process(content!);
@@ -260,6 +354,33 @@ class NotificationManager {
         content,
       );
     }
-    await _notifier!.notify(content!);
+    if (content is MessageNotificationContent &&
+        selectedNotifier is IosNotifier) {
+      bool shown;
+      try {
+        shown = await selectedNotifier.notifyMessage(
+          content,
+          forceShow: forceShow,
+        );
+      } catch (_) {
+        _resetPhotoStack(content);
+        rethrow;
+      }
+      if (!shown) {
+        // A rendered NSE alert arrived after the precheck. Do not let this
+        // suppressed photo become the local stack's first event.
+        _resetPhotoStack(content);
+      }
+      return;
+    }
+    await selectedNotifier.notify(content!);
+  }
+
+  static void _resetPhotoStack(MessageNotificationContent content) {
+    for (final modifier in _modifiers) {
+      if (modifier is NotificationModifierCoalescePhotoStack) {
+        modifier.reset(clientId: content.clientId, roomId: content.roomId);
+      }
+    }
   }
 }

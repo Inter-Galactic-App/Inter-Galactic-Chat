@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "attribution": {"provider_id": "klipy", "policy_revision": "klipy.relay-link.v1", "search_label": "Search KLIPY", "provider_label": "KLIPY"},
+  "results": [{
+    "id": "gif1", "title": "Synthetic GIF", "attribution": {"provider_id": "klipy", "source_label": "KLIPY"},
+    "preview": {"url": "https://static.klipy.com/test/preview.gif", "mime_type": "image/gif", "width": 1, "height": 1, "size_bytes": 42},
+    "media": {"url": "https://static.klipy.com/test/full.gif", "mime_type": "image/gif", "width": 1, "height": 1, "size_bytes": 42}
+  }],
+  "next_cursor": null
+}

@@ -31,6 +31,7 @@ import 'package:intergalactic/client/matrix/matrix_attachment.dart';
 import 'package:intergalactic/client/matrix/matrix_bad_encrypted_recovery.dart';
 import 'package:intergalactic/client/components/push_notification/notification_mode_policy.dart';
 import 'package:intergalactic/client/matrix/matrix_client.dart';
+import 'package:intergalactic/client/matrix/vodozemac_single_flight.dart';
 import 'package:intergalactic/client/matrix/matrix_member.dart';
 import 'package:intergalactic/client/matrix/matrix_mxc_image_provider.dart';
 import 'package:intergalactic/client/matrix/matrix_peer.dart';
@@ -1547,6 +1548,16 @@ class MatrixRoom extends Room
     return result.toString();
   }
 
+  /// Admission boundary shared by message, GIF, sticker and reaction sends.
+  void requireEncryptedSendAvailability() {
+    if (isE2EE &&
+        (MatrixClient.encryptionAvailability.value !=
+                EncryptionAvailability.ready ||
+            !_matrixRoom.client.encryptionEnabled)) {
+      throw StateError('Encryption is not available for this account.');
+    }
+  }
+
   @override
   Future<TimelineEvent?> sendMessage({
     String? message,
@@ -1557,6 +1568,13 @@ class MatrixRoom extends Room
     Map<String, dynamic>? fileExtraContent,
     List<ProcessedAttachment>? processedAttachments,
   }) async {
+    if ((message?.trim().isNotEmpty ?? false) ||
+        (processedAttachments
+                ?.whereType<MatrixProcessedAttachment>()
+                .isNotEmpty ??
+            false)) {
+      requireEncryptedSendAvailability();
+    }
     matrix.Event? replyingTo;
 
     if (inReplyTo != null) {
@@ -1566,6 +1584,7 @@ class MatrixRoom extends Room
     if (processedAttachments != null) {
       await Future.wait(
         processedAttachments.whereType<MatrixProcessedAttachment>().map((e) {
+          requireEncryptedSendAvailability();
           final extraContent = <String, dynamic>{
             ...?fileExtraContent,
             ...?matrixThreadRelationExtraContent(
@@ -1664,6 +1683,9 @@ class MatrixRoom extends Room
         _applyAutomaticMessageEffect(event, message, automaticEffect);
       }
 
+      // Reply lookup and attachment dispatch above can await. Check the target
+      // again immediately before admitting the text to the SDK's send queue.
+      requireEncryptedSendAvailability();
       var id = await _matrixRoom.sendEvent(
         event,
         inReplyTo: replyingTo,
@@ -1699,6 +1721,7 @@ class MatrixRoom extends Room
     if (!permissions.canSendMessage) {
       throw StateError('Cannot send a message to this room.');
     }
+    requireEncryptedSendAvailability();
 
     if (!message.hasAttachments) {
       return _matrixRoom.sendEvent(
@@ -1720,6 +1743,7 @@ class MatrixRoom extends Room
       final attachmentTxid = index == 0
           ? transactionId
           : '$transactionId-forward-$index';
+      requireEncryptedSendAvailability();
       final eventId = await _matrixRoom.sendFileEvent(
         processed.file,
         txid: attachmentTxid,
@@ -1855,6 +1879,13 @@ class MatrixRoom extends Room
     TimelineEvent reactingTo,
     Emoticon reaction,
   ) async {
+    try {
+      requireEncryptedSendAvailability();
+    } on StateError {
+      // Reaction controls are fire-and-forget; refusal must not escape the zone.
+      Log.w('Reaction not sent: encryption is unavailable for this account.');
+      return null;
+    }
     var recent = client.getComponent<RecentEmoticonComponent>();
     recent?.reactedEmoticon(this, reaction);
 

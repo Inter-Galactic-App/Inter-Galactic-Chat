@@ -7,6 +7,7 @@ export 'package:intergalactic/config/app_globals.dart' show preferences;
 
 import 'package:intergalactic/cache/file_cache.dart';
 import 'package:intergalactic/client/client_manager.dart';
+import 'package:intergalactic/client/components/activity/activity_account_binding.dart';
 import 'package:intergalactic/client/matrix/database/app_group/drift_database_location.dart';
 import 'package:intergalactic/client/matrix/matrix_client.dart';
 import 'package:intergalactic/client/components/activity/publishers/matrix_activity_presence_publisher.dart';
@@ -52,6 +53,7 @@ import 'package:intergalactic/config/build_config.dart';
 import 'package:intergalactic/config/app_globals.dart';
 import 'package:intergalactic/config/global_config.dart';
 import 'package:intergalactic/config/integration_defaults.dart';
+import 'package:intergalactic/config/klipy_build_client.dart';
 import 'package:intergalactic/config/layout_config.dart';
 import 'package:intergalactic/config/platform_utils.dart';
 import 'package:intergalactic/config/preferences/preference.dart';
@@ -149,9 +151,17 @@ void setActivityConnectionAlertSimulation(
 
 SoundboardPlaybackService soundboardPlaybackService =
     SoundboardPlaybackService();
-SpotifyTokenStore spotifyTokenStore = SecureSpotifyTokenStore();
+final activityAccountBinding = ActivityAccountBinding(
+  manager: () => clientManager,
+  focusedRegistration: () =>
+      preferences.isInit ? preferences.filterClient.value : null,
+);
+SpotifyTokenStore spotifyTokenStore = SelectedSpotifyTokenStore(
+  activityAccountBinding.captureTokenStore,
+);
 SpotifyConnectionService spotifyConnectionService = SpotifyConnectionService(
   authConfigProvider: spotifyAuthConfig,
+  contextKey: () => activityAccountBinding.contextKey,
   tokenStore: spotifyTokenStore,
 );
 
@@ -159,27 +169,39 @@ bool isHeadless = false;
 bool isBubble = false;
 bool _activityServiceConfigured = false;
 
-SpotifyAuthConfig spotifyAuthConfig() => resolveSpotifyAuthConfig(
-  storedClientId: preferences.isInit
-      ? preferences.activitySpotifyClientId.value
-      : null,
-  storedRedirectUri: preferences.isInit
-      ? preferences.activitySpotifyRedirectUri.value
-      : null,
-  preservedClientId: preferences.isInit
-      ? preferences.activitySpotifyLastBuildClientId.value
-      : null,
-  preservedRedirectUri: preferences.isInit
-      ? preferences.activitySpotifyLastBuildRedirectUri.value
-      : null,
-);
+SpotifyAuthConfig spotifyAuthConfig() => activityAccountBinding.spotifyConfig;
 
-String steamActivityApiBaseUrl() {
-  return resolveSteamActivityApiBaseUrl(
-    preserved: preferences.isInit
-        ? preferences.activitySteamLastBuildApiBaseUrl.value
-        : null,
-  );
+String steamActivityApiBaseUrl() => activityAccountBinding.contextKey == null
+    ? ''
+    : activityAccountBinding.configuration.steamEndpoint;
+
+void invalidateActivityConfiguration() {
+  _lastActivityBindingContext = activityAccountBinding.contextKey;
+  spotifyConnectionService.invalidate();
+  for (final source in activityService.sources) {
+    if (source is SpotifyActivitySource) unawaited(source.stop());
+    if (source is SteamActivitySource) unawaited(source.stop());
+  }
+  activityService.refreshSettings();
+}
+
+Object? _lastActivityBindingContext;
+
+void rebindActivityAccount() {
+  final context = activityAccountBinding.contextKey;
+  if (context == _lastActivityBindingContext) return;
+  _lastActivityBindingContext = context;
+  if (!spotifyConnectionService.status.isBusy) {
+    spotifyConnectionService.invalidate();
+    if (context != null) {
+      unawaited(spotifyConnectionService.restoreSavedAuthorization());
+    }
+  }
+  for (final source in activityService.sources) {
+    if (source is SpotifyActivitySource) source.notifySettingsChanged();
+    if (source is SteamActivitySource) source.notifySettingsChanged();
+  }
+  activityService.refreshSettings();
 }
 
 Future<void>? loading;
@@ -552,7 +574,9 @@ Future<void> initNecessary({
   // opens one. On iOS this runs the App Group migration for every account
   // directory on disk; on every other platform it returns at once.
   await DriftDatabaseLocation.prepare();
+  await KlipyBuildClient.initialize(rootBundle);
   clientManager = await ClientManager.init();
+  rebindActivityAccount();
   // B3: this launch has read from the resolved location. The launch after a
   // confirmed one deletes the app-private copy.
   await DriftDatabaseLocation.confirmLaunchRead();
@@ -567,11 +591,13 @@ Future<void> initNecessary({
   soundboardPlaybackService.configure(clientManager!.callManager);
   activityService.refreshSettings();
   clientManager!.onClientAdded.stream.listen((_) {
-    activityService.refreshSettings();
+    rebindActivityAccount();
   });
   clientManager!.onClientRemoved.stream.listen((_) {
-    activityService.refreshSettings();
+    rebindActivityAccount();
   });
+  clientManager!.onSync.stream.listen((_) => rebindActivityAccount());
+  clientManager!.onClientUpdated.stream.listen((_) => rebindActivityAccount());
   Diagnostics.setPostInit();
 
   shortcutsManager.init();
@@ -685,7 +711,7 @@ Future<void> initActivityService() async {
   activityService.configure(
     settingsProvider: () => ActivitySettings.fromPreferences(preferences),
   );
-  unawaited(spotifyConnectionService.refreshStatus());
+  unawaited(spotifyConnectionService.restoreSavedAuthorization());
 
   if (!_activityServiceConfigured) {
     if (BuildConfig.IOS) {
@@ -711,7 +737,11 @@ Future<void> initActivityService() async {
       activityService.registerSource(
         SpotifyActivitySource(
           authConfigProvider: spotifyAuthConfig,
+          contextKey: () => activityAccountBinding.contextKey,
+          accountId: () => activityAccountBinding.accountId,
           tokenStore: spotifyTokenStore,
+          onConnectionEvidence: (playback) =>
+              spotifyConnectionService.observePlayback(playback),
           enabled: () => preferences.activityShowSpotify.value,
         ),
       );
@@ -721,7 +751,9 @@ Future<void> initActivityService() async {
       activityService.registerSource(
         SteamActivitySource(
           summaryEndpoint: steamActivityApiBaseUrl,
-          steamId: () => preferences.activitySteamId.value,
+          steamId: () => activityAccountBinding.configuration.steamId,
+          contextKey: () => activityAccountBinding.contextKey,
+          accountId: () => activityAccountBinding.accountId,
           enabled: () => preferences.activityShowGame.value,
         ),
       );

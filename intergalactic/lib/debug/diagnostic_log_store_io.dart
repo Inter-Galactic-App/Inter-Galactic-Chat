@@ -8,6 +8,8 @@ import 'package:path/path.dart' as path;
 class DiagnosticLogStore {
   static const _filePrefix = 'intergalactic-';
   static const _fileExtension = '.log';
+  static const _startupHeader = '--- Inter Galactic diagnostic log started ';
+  static const _crashTailBytes = 48 * 1024;
 
   late Directory _directory;
   late int _maxFileBytes;
@@ -19,10 +21,12 @@ class DiagnosticLogStore {
   String? _currentDateStamp;
   Future<void> _pending = Future<void>.value();
   bool _initialized = false;
+  String _preRestartLog = '';
 
   bool get isInitialized => _initialized;
 
   String? get logDirectoryPath => _initialized ? _directory.path : null;
+  String get preRestartLog => _preRestartLog;
 
   Future<void> initialize({
     String? directoryPath,
@@ -30,19 +34,24 @@ class DiagnosticLogStore {
     int maxFiles = 10,
     int maxTotalBytes = 25 * 1024 * 1024,
     Duration retention = const Duration(days: 14),
+    DateTime? pendingCrashAt,
   }) async {
-    _directory =
-        Directory(directoryPath ?? await AppConfig.getLogDirectoryPath());
+    _directory = Directory(
+      directoryPath ?? await AppConfig.getLogDirectoryPath(),
+    );
     _maxFileBytes = maxFileBytes;
     _maxFiles = maxFiles;
     _maxTotalBytes = maxTotalBytes;
     _retention = retention;
 
     await _directory.create(recursive: true);
+    if (pendingCrashAt != null) {
+      _preRestartLog = await _readPreRestartLog(pendingCrashAt);
+    }
     _initialized = true;
     await _prune();
     await append(
-      '--- Inter Galactic diagnostic log started ${DateTime.now().toUtc().toIso8601String()} ---\n',
+      '$_startupHeader${DateTime.now().toUtc().toIso8601String()} ---\n',
       flush: true,
     );
   }
@@ -110,6 +119,7 @@ class DiagnosticLogStore {
   }
 
   Future<void> clear() async {
+    _preRestartLog = '';
     if (!_initialized) {
       return;
     }
@@ -124,6 +134,54 @@ class DiagnosticLogStore {
     }
     _currentFile = null;
     _currentDateStamp = null;
+  }
+
+  Future<String> _readPreRestartLog(DateTime pendingCrashAt) async {
+    try {
+      final files = await _logFiles();
+      files.sort(
+        (a, b) => b.statSync().modified.compareTo(a.statSync().modified),
+      );
+      var remaining = _crashTailBytes;
+      final chunks = <String>[];
+      for (final file in files) {
+        if (remaining <= 0) break;
+        final handle = await file.open();
+        try {
+          final size = await handle.length();
+          final start = size > remaining ? size - remaining : 0;
+          await handle.setPosition(start);
+          final bytes = await handle.read(size - start);
+          remaining -= bytes.length;
+          final text = utf8.decode(bytes, allowMalformed: true);
+          final complete = start == 0
+              ? text
+              : text.contains('\n')
+              ? text.substring(text.indexOf('\n') + 1)
+              : '';
+          chunks.add(complete);
+          if (complete.contains(_startupHeader)) break;
+        } finally {
+          await handle.close();
+        }
+      }
+      final tail = chunks.reversed.join('\n');
+      final headers = RegExp(
+        '^$_startupHeader([^ ]+) ---\$',
+        multiLine: true,
+      ).allMatches(tail);
+      // Without a visible run boundary, the retained tail cannot be attributed
+      // to the pending crash rather than a later launch.
+      if (headers.isEmpty) return '';
+      final lastHeader = headers.last;
+      final startedAt = DateTime.tryParse(lastHeader.group(1)!);
+      // A newer run has already written logs since the pending marker.
+      // Avoid assigning that intervening run's tail to the crash.
+      if (startedAt == null || startedAt.isAfter(pendingCrashAt)) return '';
+      return tail.substring(lastHeader.start);
+    } catch (_) {
+      return '';
+    }
   }
 
   Future<void> _appendInternal(String line, {required bool flush}) async {
@@ -195,8 +253,12 @@ class DiagnosticLogStore {
 
   File _fileFor(String dateStamp, int index) {
     final suffix = index == 0 ? '' : '.$index';
-    return File(path.join(
-        _directory.path, '$_filePrefix$dateStamp$suffix$_fileExtension'));
+    return File(
+      path.join(
+        _directory.path,
+        '$_filePrefix$dateStamp$suffix$_fileExtension',
+      ),
+    );
   }
 
   Future<List<File>> _logFiles() async {
@@ -209,9 +271,10 @@ class DiagnosticLogStore {
         .where((entity) => entity is File)
         .cast<File>()
         .where((file) {
-      final name = path.basename(file.path);
-      return name.startsWith(_filePrefix) && name.endsWith(_fileExtension);
-    }).toList();
+          final name = path.basename(file.path);
+          return name.startsWith(_filePrefix) && name.endsWith(_fileExtension);
+        })
+        .toList();
   }
 
   Future<void> _prune({bool forceOne = false}) async {
@@ -230,8 +293,9 @@ class DiagnosticLogStore {
     }
 
     final remaining = await _logFiles();
-    remaining
-        .sort((a, b) => a.statSync().modified.compareTo(b.statSync().modified));
+    remaining.sort(
+      (a, b) => a.statSync().modified.compareTo(b.statSync().modified),
+    );
 
     var totalBytes = 0;
     for (final file in remaining) {

@@ -59,7 +59,7 @@ class _EmoticonPickerState extends State<EmoticonPicker>
   PageStorageBucket bucket = PageStorageBucket();
   final TextEditingController emojiSearchController = TextEditingController();
   final TextEditingController stickerSearchController = TextEditingController();
-  final TextEditingController gifSearchController = TextEditingController();
+  TextEditingController gifSearchController = TextEditingController();
 
   String get labelEmojiPickerEmojiTab => Intl.message(
     "Emoji",
@@ -131,6 +131,15 @@ class _EmoticonPickerState extends State<EmoticonPicker>
   @override
   void didUpdateWidget(covariant EmoticonPicker oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.gifComponent, widget.gifComponent) ||
+        (oldWidget.allowGifSearch && !widget.allowGifSearch)) {
+      // Do not send a previous account/provider's query to its replacement.
+      // Retire after child listeners have detached; never clear the old live
+      // controller, which could itself dispatch an empty-query request.
+      final previous = gifSearchController;
+      gifSearchController = TextEditingController();
+      WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
+    }
     final oldTabs = tabTypesFor(oldWidget);
     final newTabs = tabTypes;
     if (_sameTabTypes(oldTabs, newTabs)) return;
@@ -238,10 +247,18 @@ class _EmoticonPickerState extends State<EmoticonPicker>
 
     final gifPage = widget.allowGifSearch && widget.gifComponent != null
         ? GifPicker(
+            key: ObjectKey(widget.gifComponent),
+            active: tabTypes[controller.index] == _EmoticonPickerTab.gif,
             focus: widget.gifSearchFocus,
             searchController: gifSearchController,
             showSearchBar: widget.mobileStyle,
             search: widget.gifComponent!.search,
+            prepareSearch: widget.gifComponent is GifSearchPreparation
+                ? (widget.gifComponent as GifSearchPreparation).prepareSearch
+                : null,
+            onPrepared: (_) {
+              if (mounted) setState(() {});
+            },
             placeholderText: widget.gifComponent!.searchPlaceholder,
             gifPicked: widget.onGifPressed,
           )

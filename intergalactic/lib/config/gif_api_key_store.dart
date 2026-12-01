@@ -4,8 +4,24 @@ import 'package:intergalactic/config/build_config.dart';
 import 'package:intergalactic/config/integration_defaults.dart';
 import 'package:intergalactic/config/preferences.dart';
 import 'package:intergalactic/config/preferences/string_preference.dart';
+import 'package:intergalactic/config/preferences/bool_preference.dart';
+import 'package:intergalactic/config/klipy_build_client.dart';
 
 class GifApiKeyStore {
+  static final _directConsent = BoolPreference(
+    'gif_search.klipy_direct_consent_v1',
+    defaultValue: false,
+  );
+
+  static bool get directSearchConsent => _directConsent.value;
+  static Stream<bool> get onDirectSearchConsentChanged =>
+      _directConsent.onChanged;
+  static Future<void> setDirectSearchConsent(bool value) =>
+      _directConsent.set(value);
+
+  // Legacy keys have no approved distributable-key classification. Provisioning
+  // an approved direct client is a separate activation gate, not key migration.
+  static bool get hasApprovedDirectClient => KlipyBuildClient.current.available;
   static const String preferenceKey = "gif_search.klipy_api_key";
   static const String relayPreferenceKey = "gif_search.relay_base_url";
 
@@ -15,9 +31,9 @@ class GifApiKeyStore {
       NullableStringPreference(relayPreferenceKey, defaultValue: null);
   static final NullableStringPreference _lastBuildRelayBaseUrlPreference =
       NullableStringPreference(
-    Preferences.gifSearchLastBuildRelayBaseUrlKey,
-    defaultValue: null,
-  );
+        Preferences.gifSearchLastBuildRelayBaseUrlKey,
+        defaultValue: null,
+      );
 
   static String? get apiKey => _normalize(_apiKeyPreference.value);
 
@@ -32,11 +48,7 @@ class GifApiKeyStore {
   static String? get preservedRelayBaseUrl =>
       normalizeGifRelayBaseUrl(_lastBuildRelayBaseUrlPreference.value);
 
-  static String? get relayBaseUrl => resolveGifRelayBaseUrl(
-        saved: _relayBaseUrlPreference.value,
-        bundled: BuildConfig.GIF_API_BASE_URL,
-        preserved: _lastBuildRelayBaseUrlPreference.value,
-      );
+  static String? get relayBaseUrl => null;
 
   static bool get hasSavedRelayBaseUrl => savedRelayBaseUrl != null;
 
@@ -46,7 +58,8 @@ class GifApiKeyStore {
 
   static bool get hasRelayBaseUrl => relayBaseUrl != null;
 
-  static bool get hasSearchProvider => hasRelayBaseUrl || hasApiKey;
+  static bool get hasSearchProvider =>
+      directSearchConsent && KlipyBuildClient.selectedClient != null;
 
   static Stream<String?> get onChanged =>
       _apiKeyPreference.onChanged.map(_normalize);
@@ -87,27 +100,27 @@ class GifApiKeyStore {
   }
 
   static String get providerStatusLabel {
-    final savedRelay = savedRelayBaseUrl;
-    if (savedRelay != null) {
-      return "Using saved relay $savedRelay";
+    if (hasApprovedDirectClient) {
+      return directSearchConsent
+          ? 'Direct GIF client available'
+          : 'Direct GIF client awaiting search consent';
     }
-
-    final bundledRelay = bundledRelayBaseUrl;
-    if (bundledRelay != null) {
-      return "Using relay configured for this build";
+    if (KlipyBuildClient.privateQaAvailable) {
+      return directSearchConsent
+          ? 'Private Windows QA client available; production is not approved'
+          : 'Private Windows QA client awaiting direct-search consent';
     }
-
-    final preservedRelay = preservedRelayBaseUrl;
-    if (preservedRelay != null) {
-      return "Using relay preserved from previous build";
+    if (directSearchConsent) {
+      return 'Direct consent saved; awaiting an approved client key';
     }
-
-    final key = apiKey;
-    if (key != null) {
-      return statusLabel;
+    // Initialization also records this build's default on a fresh install.
+    final hasPriorRelay =
+        hasPreservedRelayBaseUrl &&
+        preservedRelayBaseUrl != bundledRelayBaseUrl;
+    if (hasSavedRelayBaseUrl || hasPriorRelay || hasApiKey) {
+      return 'Previous GIF setup is retained but inactive';
     }
-
-    return "No relay or API key configured";
+    return 'Direct GIF search is not set up';
   }
 
   static String? _normalize(String? value) {

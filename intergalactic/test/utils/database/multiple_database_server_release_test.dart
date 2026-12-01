@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:drift/drift.dart';
+import 'package:drift/isolate.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intergalactic/utils/database/multiple_database_server.dart';
 
@@ -84,6 +86,80 @@ void main() {
       );
     },
   );
+
+  test('failed shutdown keeps old owner and refuses replacement', () async {
+    var failShutdown = true;
+    final server = MultiDatabaseServer.withShutdownForTesting((isolate) async {
+      if (failShutdown) throw StateError('synthetic shutdown failure');
+      await isolate.shutdownAll();
+    });
+    final path = dbPath('failed-shutdown.db');
+
+    Future<Object?> connect() async {
+      final reply = ReceivePort();
+      try {
+        server.connectPortForTesting.send([path, reply.sendPort]);
+        return await reply.first.timeout(const Duration(seconds: 5));
+      } finally {
+        reply.close();
+      }
+    }
+
+    Future<bool> release() async {
+      final reply = ReceivePort();
+      try {
+        server.connectPortForTesting.send([
+          kDatabaseReleaseCommand,
+          path,
+          reply.sendPort,
+        ]);
+        return await reply.first.timeout(const Duration(seconds: 5)) == true;
+      } finally {
+        reply.close();
+      }
+    }
+
+    try {
+      final firstPort = await connect();
+      expect(firstPort, isA<SendPort>());
+      final first = await DriftIsolate.fromConnectPort(
+        firstPort! as SendPort,
+        serialize: true,
+      ).connect();
+      await first.executor.ensureOpen(_NoopUser());
+      await first.executor.runCustom('CREATE TABLE t (v TEXT)', const []);
+      expect(await release(), isFalse);
+      expect(
+        await connect(),
+        isFalse,
+        reason: 'the old SQLite owner has not settled',
+      );
+
+      failShutdown = false;
+      expect(await release(), isTrue);
+      final replacementPort = await connect();
+      expect(replacementPort, isA<SendPort>());
+      final replacement = await DriftIsolate.fromConnectPort(
+        replacementPort! as SendPort,
+        serialize: true,
+      ).connect();
+      await replacement.executor.ensureOpen(_NoopUser());
+      expect(
+        await replacement.executor.runSelect('SELECT v FROM t', const []),
+        isEmpty,
+      );
+      expect(await release(), isTrue);
+    } finally {
+      failShutdown = false;
+      try {
+        await release();
+      } catch (_) {
+        // Preserve the original assertion failure; the sealed runner retains
+        // its process and database evidence if shutdown itself is broken.
+      }
+      server.closeForTesting();
+    }
+  });
 }
 
 class _NoopUser extends QueryExecutorUser {

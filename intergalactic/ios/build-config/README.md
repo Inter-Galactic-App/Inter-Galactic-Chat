@@ -88,6 +88,13 @@ enable the notification debug harness. The resulting Runner app has its own
 signature/APNs receipt. Select `--kind ipa --export-method development` if
 an exported development IPA in Release mode is wanted instead.
 
+The NSE key availability repair stays off unless a development app build also
+passes `--enable-ios-nse-key-repair`. The wrapper emits an explicit
+`ENABLE_IOS_NSE_KEY_REPAIR=true` or `false` Dart define for development apps,
+records the choice in its plan and receipt, and verifies the generated define
+after the build. The option is rejected for IPA builds. A shell environment
+variable cannot opt in silently.
+
 Every successful build rechecks the patched source, lock/package paths and
 Pod symlink; measures the CargoKit and wrapped pod archives; verifies E8
 exports and signatures; checks Runner and all three extension identities,

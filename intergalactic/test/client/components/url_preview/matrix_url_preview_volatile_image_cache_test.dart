@@ -8,6 +8,7 @@ import 'package:intergalactic/client/matrix/components/url_preview/url_preview_d
 import 'package:intergalactic/client/timeline_events/timeline_event.dart';
 import 'package:intergalactic/client/timeline_events/timeline_event_message.dart';
 import 'package:intergalactic/config/app_globals.dart' as globals;
+import 'package:intergalactic/config/preferences.dart';
 import 'package:matrix/matrix.dart' as matrix;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:test/test.dart';
@@ -19,8 +20,9 @@ void main() {
     // Direct-fetch fallback is opt-in per room encryption state as of
     // 2026-09-09 - this file's rooms are unencrypted, so only that half needs
     // granting for its direct-fetch mechanics to remain reachable.
-    await globals.preferences.allowDirectUrlPreviewFallbackInUnencryptedChat
-        .set(true);
+    await globals.preferences.applyDirectUrlPreviewFallbackMode(
+      Preferences.directUrlPreviewFallbackUnencryptedOnly,
+    );
   });
 
   test(
@@ -55,6 +57,7 @@ void main() {
 
       var directCalls = 0;
       var networkCalls = 0;
+      const account = '@alice:example.test';
       final firstComponent = MatrixUrlPreviewComponent(
         firstClient,
         responseFetcher: (_, __) async {
@@ -74,7 +77,7 @@ void main() {
           );
         },
         uriNormalizer: (uri) async => uri,
-        matrixClientProvider: (_) => _FakeSdkClient(),
+        matrixClientProvider: (_) => _FakeSdkClient(account),
         durableCache: durableCache,
       );
 
@@ -88,6 +91,7 @@ void main() {
       expect(directCalls, 1);
       expect(networkCalls, 1);
 
+      MatrixUrlPreviewComponent.clearSharedMemoryCachesForTesting();
       final secondClient = _FakeMatrixClient('client-b');
       final secondRoom = _FakeRoom(
         identifier: '!room:example.org',
@@ -112,7 +116,7 @@ void main() {
           return null;
         },
         uriNormalizer: (uri) async => uri,
-        matrixClientProvider: (_) => _FakeSdkClient(),
+        matrixClientProvider: (_) => _FakeSdkClient(account),
         durableCache: durableCache,
       );
 
@@ -244,6 +248,11 @@ class _FakeMatrixClient implements MatrixClient {
 }
 
 class _FakeSdkClient implements matrix.Client {
+  _FakeSdkClient([this.userID]);
+
+  @override
+  final String? userID;
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

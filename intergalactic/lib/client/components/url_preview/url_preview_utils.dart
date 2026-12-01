@@ -113,6 +113,7 @@ UrlPreviewData? sanitizeUrlPreviewDataForUri(Uri uri, UrlPreviewData? data) {
     postingAccount: data.postingAccount,
     stats: data.stats,
     volatileImageOmitted: data.volatileImageOmitted,
+    usesFallbackImage: data.usesFallbackImage,
   );
 }
 
@@ -199,6 +200,9 @@ UrlPreviewData? mergeUrlPreviewData(
     title: base.title ?? fallback.title,
     description: base.description ?? fallback.description,
     image: base.image ?? fallback.image,
+    usesFallbackImage: base.image != null
+        ? base.usesFallbackImage
+        : fallback.usesFallbackImage,
     imageUri: base.imageUri ?? fallback.imageUri,
     imageWidth: base.imageWidth ?? fallback.imageWidth,
     imageHeight: base.imageHeight ?? fallback.imageHeight,

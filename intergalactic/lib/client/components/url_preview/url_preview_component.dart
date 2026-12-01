@@ -5,7 +5,9 @@ import 'package:flutter/widgets.dart';
 
 abstract class UrlPreviewComponent<T extends Client> implements Component<T> {
   bool shouldGetPreviewDataForTimelineEvent(
-      Timeline timeline, TimelineEvent event);
+    Timeline timeline,
+    TimelineEvent event,
+  );
 
   bool shouldGetPreviewsInRoom(Room room);
 
@@ -31,8 +33,10 @@ abstract class UrlPreviewComponent<T extends Client> implements Component<T> {
   // Instead of storing null, which is a bit confusing as if the cache returns null, does that mean we have
   // nothing cached, or the result was invalid? maybe this is dumb but it was the simplest way
   // to prevent weird ui glitches when failed fetches kept getting retried.
-  static UrlPreviewData invalidPreviewData =
-      UrlPreviewData(Uri.new(), title: "Unable to get url preview ");
+  static UrlPreviewData invalidPreviewData = UrlPreviewData(
+    Uri.new(),
+    title: "Unable to get url preview ",
+  );
 }
 
 class UrlPreviewData {
@@ -47,6 +51,7 @@ class UrlPreviewData {
   final String? postingAccount;
   final String? stats;
   final bool volatileImageOmitted;
+  final bool usesFallbackImage;
 
   const UrlPreviewData(
     this.uri, {
@@ -60,6 +65,7 @@ class UrlPreviewData {
     this.postingAccount,
     this.stats,
     this.volatileImageOmitted = false,
+    this.usesFallbackImage = false,
   });
 
   UrlPreviewData copyWith({
@@ -74,6 +80,7 @@ class UrlPreviewData {
     String? postingAccount,
     String? stats,
     bool? volatileImageOmitted,
+    bool? usesFallbackImage,
   }) {
     return UrlPreviewData(
       uri ?? this.uri,
@@ -87,6 +94,7 @@ class UrlPreviewData {
       postingAccount: postingAccount ?? this.postingAccount,
       stats: stats ?? this.stats,
       volatileImageOmitted: volatileImageOmitted ?? this.volatileImageOmitted,
+      usesFallbackImage: usesFallbackImage ?? this.usesFallbackImage,
     );
   }
 }

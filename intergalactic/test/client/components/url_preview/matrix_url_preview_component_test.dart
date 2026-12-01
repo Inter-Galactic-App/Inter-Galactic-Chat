@@ -15,6 +15,7 @@ import 'package:intergalactic/client/matrix/components/url_preview/url_preview_f
 import 'package:intergalactic/client/timeline_events/timeline_event.dart';
 import 'package:intergalactic/client/timeline_events/timeline_event_message.dart';
 import 'package:intergalactic/config/app_globals.dart' as globals;
+import 'package:intergalactic/config/preferences.dart';
 import 'package:intergalactic/debug/log.dart';
 import 'package:intergalactic/ui/molecules/timeline_events/events/timeline_event_view_url_previews.dart';
 import 'package:intergalactic/ui/molecules/url_preview_widget.dart';
@@ -36,52 +37,12 @@ void main() {
     // rather than silently degrading it to server-only. The gate itself is
     // pinned in url_preview_direct_fallback_consent_test.dart, including
     // that leaving it ungranted (the real default) blocks the fallback.
-    await globals.preferences.allowDirectUrlPreviewFallbackInE2EEChat.set(true);
-    await globals.preferences.allowDirectUrlPreviewFallbackInUnencryptedChat
-        .set(true);
+    await globals.preferences.applyDirectUrlPreviewFallbackMode(
+      Preferences.directUrlPreviewFallbackAllChats,
+    );
   });
 
   group('MatrixUrlPreviewComponent', () {
-    test('configured Inter Galactic preview service is homeserver-scoped', () {
-      expect(
-        MatrixUrlPreviewComponent.canUseIntergalacticPreviewServiceForIdentity(
-          homeserver: Uri.parse('https://matrix.ourgalaxy.space'),
-          userId: '@preview:ourgalaxy.space',
-        ),
-        isTrue,
-      );
-      expect(
-        MatrixUrlPreviewComponent.canUseIntergalacticPreviewServiceForIdentity(
-          homeserver: Uri.parse('https://example.org'),
-          userId: '@preview:ourgalaxy.space',
-        ),
-        isTrue,
-      );
-      expect(
-        MatrixUrlPreviewComponent.canUseIntergalacticPreviewServiceForIdentity(
-          homeserver: Uri.parse('https://example.org'),
-          userId: '@preview:example.org',
-        ),
-        isFalse,
-      );
-      expect(
-        MatrixUrlPreviewComponent.canUseIntergalacticPreviewServiceForIdentity(
-          homeserver: Uri.parse('https://example.org'),
-          userId: '@preview:example.org',
-          allowedHomeservers: 'example.org',
-        ),
-        isTrue,
-      );
-      expect(
-        MatrixUrlPreviewComponent.canUseIntergalacticPreviewServiceForIdentity(
-          homeserver: Uri.parse('https://elsewhere.example'),
-          userId: '@preview:example.org:8448',
-          allowedHomeservers: 'example.org',
-        ),
-        isTrue,
-      );
-    });
-
     test('Inter Galactic preview HTTP cooldown statuses are explicit', () {
       expect(
         MatrixUrlPreviewComponent.shouldTemporarilyDisableIntergalacticPreviewServiceForStatus(
@@ -598,16 +559,6 @@ void main() {
       );
       final timeline = _FakeTimeline(room: room, events: [event]);
 
-      await durableCache.put(
-        Uri.parse('https://durable.example/article'),
-        UrlPreviewData(
-          Uri.parse('https://durable.example/article'),
-          siteName: 'Durable',
-          title: 'Stored title',
-          description: 'Stored description',
-        ),
-      );
-
       var responseCalls = 0;
       final component = MatrixUrlPreviewComponent(
         mxClient,
@@ -619,6 +570,16 @@ void main() {
         uriNormalizer: (uri) async => uri,
         matrixClientProvider: (_) => sdkClient,
         durableCache: durableCache,
+      );
+      await durableCache.put(
+        Uri.parse('https://durable.example/article'),
+        UrlPreviewData(
+          Uri.parse('https://durable.example/article'),
+          siteName: 'Durable',
+          title: 'Stored title',
+          description: 'Stored description',
+        ),
+        scope: component.cacheScopeForTesting(room),
       );
 
       final preview = await component.getPreview(timeline, event);
@@ -652,6 +613,18 @@ void main() {
         );
         final timeline = _FakeTimeline(room: room, events: [event]);
 
+        var networkCalls = 0;
+        final component = MatrixUrlPreviewComponent(
+          mxClient,
+          responseFetcher: (_, __) async {
+            networkCalls += 1;
+            return {'og:site_name': 'TikTok', 'og:title': 'Fresh video'};
+          },
+          directFetcher: (_) async => null,
+          uriNormalizer: (uri) async => uri,
+          matrixClientProvider: (_) => _FakeSdkClient(),
+          durableCache: durableCache,
+        );
         // Seed a current entry, then make its persisted shape match the
         // version-1 generic TikTok fallback seen in the owner capture.
         await durableCache.put(
@@ -661,6 +634,7 @@ void main() {
             siteName: 'TikTok',
             title: 'Temporary seed title',
           ),
+          scope: component.cacheScopeForTesting(room),
         );
         final entryKey = prefs.getStringList('$cachePrefix.index')!.single;
         final legacy =
@@ -676,26 +650,13 @@ void main() {
           ..['volatile_image_omitted'] = false;
         await prefs.setString(entryKey, jsonEncode(legacy));
 
-        var networkCalls = 0;
-        final component = MatrixUrlPreviewComponent(
-          mxClient,
-          responseFetcher: (_, __) async {
-            networkCalls += 1;
-            return {'og:site_name': 'TikTok', 'og:title': 'Fresh video'};
-          },
-          directFetcher: (_) async => null,
-          uriNormalizer: (uri) async => uri,
-          matrixClientProvider: (_) => _FakeSdkClient(),
-          durableCache: durableCache,
-        );
-
         final preview = await component.getPreview(timeline, event);
 
         expect(preview?.title, 'Fresh video');
         expect(networkCalls, 1);
         final refreshed =
             jsonDecode(prefs.getString(entryKey)!) as Map<String, dynamic>;
-        expect(refreshed['version'], 2);
+        expect(refreshed['version'], 4);
       },
     );
 
@@ -743,6 +704,7 @@ void main() {
 
         var directCalls = 0;
         var networkCalls = 0;
+        const account = '@alice:example.test';
         final firstComponent = MatrixUrlPreviewComponent(
           firstClient,
           responseFetcher: (_, __) async {
@@ -762,7 +724,7 @@ void main() {
             );
           },
           uriNormalizer: (uri) async => uri,
-          matrixClientProvider: (_) => _FakeSdkClient(),
+          matrixClientProvider: (_) => _FakeSdkClient(account),
           durableCache: durableCache,
         );
 
@@ -775,6 +737,7 @@ void main() {
         expect(directCalls, 1);
         expect(networkCalls, 1);
 
+        MatrixUrlPreviewComponent.clearSharedMemoryCachesForTesting();
         final secondComponent = MatrixUrlPreviewComponent(
           secondClient,
           responseFetcher: (_, __) async {
@@ -786,7 +749,7 @@ void main() {
             return null;
           },
           uriNormalizer: (uri) async => uri,
-          matrixClientProvider: (_) => _FakeSdkClient(),
+          matrixClientProvider: (_) => _FakeSdkClient(account),
           durableCache: durableCache,
         );
 
@@ -823,11 +786,6 @@ void main() {
         );
         final timeline = _FakeTimeline(room: room, events: [event]);
 
-        await durableCache.put(
-          previewUri,
-          UrlPreviewData(previewUri, title: 'Text-only social preview'),
-        );
-
         var directCalls = 0;
         var networkCalls = 0;
         final component = MatrixUrlPreviewComponent(
@@ -843,6 +801,12 @@ void main() {
           uriNormalizer: (uri) async => uri,
           matrixClientProvider: (_) => _FakeSdkClient(),
           durableCache: durableCache,
+        );
+
+        await durableCache.put(
+          previewUri,
+          UrlPreviewData(previewUri, title: 'Text-only social preview'),
+          scope: component.cacheScopeForTesting(room),
         );
 
         final preview = await component.getPreview(timeline, event);
@@ -874,16 +838,6 @@ void main() {
         final timeline = _FakeTimeline(room: room, events: [event]);
         var now = DateTime(2026, 6, 24, 12);
 
-        await durableCache.put(
-          previewUri,
-          UrlPreviewData(
-            previewUri,
-            siteName: 'Instagram',
-            title: 'Stored reel',
-            volatileImageOmitted: true,
-          ),
-        );
-
         var directCalls = 0;
         var networkCalls = 0;
         final component = MatrixUrlPreviewComponent(
@@ -900,6 +854,17 @@ void main() {
           matrixClientProvider: (_) => _FakeSdkClient(),
           durableCache: durableCache,
           now: () => now,
+        );
+
+        await durableCache.put(
+          previewUri,
+          UrlPreviewData(
+            previewUri,
+            siteName: 'Instagram',
+            title: 'Stored reel',
+            volatileImageOmitted: true,
+          ),
+          scope: component.cacheScopeForTesting(room),
         );
 
         final firstPreview = await component.getPreview(timeline, event);
@@ -957,20 +922,8 @@ void main() {
           'https://scontent-abc1.cdninstagram.com/pic.jpg?oe=64AB1234',
         );
 
-        await durableCache.put(
-          previewUri,
-          UrlPreviewData(
-            previewUri,
-            siteName: 'Instagram',
-            imageUri: volatileImageUri,
-            image: NetworkImage(volatileImageUri.toString()),
-          ),
-        );
-
         // Past the 12-hour volatile-image TTL, but well within the 5-day
         // validTtl - the record is not stale, only its image is gone.
-        now = now.add(const Duration(hours: 13));
-
         var responseCalls = 0;
         final component = MatrixUrlPreviewComponent(
           mxClient,
@@ -984,6 +937,18 @@ void main() {
           durableCache: durableCache,
           now: () => now,
         );
+        await durableCache.put(
+          previewUri,
+          UrlPreviewData(
+            previewUri,
+            siteName: 'Instagram',
+            imageUri: volatileImageUri,
+            image: NetworkImage(volatileImageUri.toString()),
+          ),
+          scope: component.cacheScopeForTesting(room),
+        );
+
+        now = now.add(const Duration(hours: 13));
 
         final preview = await component.getPreview(timeline, event);
 
@@ -1018,19 +983,6 @@ void main() {
       );
       final timeline = _FakeTimeline(room: room, events: [event]);
 
-      await durableCache.put(
-        previewUri,
-        UrlPreviewData(
-          previewUri,
-          siteName: 'Example',
-          title: 'Stored stale preview',
-          image: NetworkImage(staleThumbnailUri.toString()),
-          imageUri: staleThumbnailUri,
-          imageWidth: 1,
-          imageHeight: 1,
-        ),
-      );
-
       var networkCalls = 0;
       final component = MatrixUrlPreviewComponent(
         mxClient,
@@ -1048,6 +1000,19 @@ void main() {
         uriNormalizer: (uri) async => uri,
         matrixClientProvider: (_) => sdkClient,
         durableCache: durableCache,
+      );
+      await durableCache.put(
+        previewUri,
+        UrlPreviewData(
+          previewUri,
+          siteName: 'Example',
+          title: 'Stored stale preview',
+          image: NetworkImage(staleThumbnailUri.toString()),
+          imageUri: staleThumbnailUri,
+          imageWidth: 1,
+          imageHeight: 1,
+        ),
+        scope: component.cacheScopeForTesting(room),
       );
 
       final restoredPreview = await component.getPreview(timeline, event);
@@ -1094,16 +1059,6 @@ void main() {
       );
       final timeline = _FakeTimeline(room: room, events: [event]);
 
-      await durableCache.put(
-        Uri.parse('https://stale.example/article'),
-        UrlPreviewData(
-          Uri.parse('https://stale.example/article'),
-          siteName: 'Stale',
-          title: 'Stored stale title',
-        ),
-      );
-      now = now.add(const Duration(days: 2));
-
       var responseCalls = 0;
       final component = MatrixUrlPreviewComponent(
         mxClient,
@@ -1120,6 +1075,16 @@ void main() {
         durableCache: durableCache,
         now: () => now,
       );
+      await durableCache.put(
+        Uri.parse('https://stale.example/article'),
+        UrlPreviewData(
+          Uri.parse('https://stale.example/article'),
+          siteName: 'Stale',
+          title: 'Stored stale title',
+        ),
+        scope: component.cacheScopeForTesting(room),
+      );
+      now = now.add(const Duration(days: 2));
 
       final preview = await component.getPreview(timeline, event);
 
@@ -1146,11 +1111,6 @@ void main() {
       );
       final timeline = _FakeTimeline(room: room, events: [event]);
 
-      await durableCache.put(
-        Uri.parse('https://invalid.example/article'),
-        UrlPreviewComponent.invalidPreviewData,
-      );
-
       var responseCalls = 0;
       final component = MatrixUrlPreviewComponent(
         mxClient,
@@ -1162,6 +1122,11 @@ void main() {
         uriNormalizer: (uri) async => uri,
         matrixClientProvider: (_) => sdkClient,
         durableCache: durableCache,
+      );
+      await durableCache.put(
+        Uri.parse('https://invalid.example/article'),
+        UrlPreviewComponent.invalidPreviewData,
+        scope: component.cacheScopeForTesting(room),
       );
 
       final first = await component.getPreview(timeline, event);
@@ -1212,8 +1177,9 @@ void main() {
       // test target, so this scenario alone distinguishes the two: it only
       // passes once the gate no longer excludes desktop/mobile.
       final mxClient = _FakeMatrixClient('client-a');
-      await globals.preferences.allowDirectUrlPreviewFallbackInUnencryptedChat
-          .set(false);
+      await globals.preferences.applyDirectUrlPreviewFallbackMode(
+        Preferences.directUrlPreviewFallbackOff,
+      );
 
       final component = MatrixUrlPreviewComponent(
         mxClient,
@@ -2445,6 +2411,11 @@ class _FakeMatrixClient implements MatrixClient {
 }
 
 class _FakeSdkClient implements matrix.Client {
+  _FakeSdkClient([this.userID]);
+
+  @override
+  final String? userID;
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

@@ -10,21 +10,46 @@ import 'package:drift/drift.dart';
 import 'package:drift/isolate.dart';
 import 'package:drift/native.dart';
 import 'package:sqlite3/common.dart' show CommonDatabase;
+import 'package:intergalactic/utils/database/database_platform_io.dart'
+    show ManagedCommitAuthority;
 
 /// Message verb for the release protocol. A connect request is a two-element
 /// list and a release request is a three-element list led by this, so older
 /// callers that only ever send `[name, port]` are unaffected.
 const String kDatabaseReleaseCommand = '__release__';
+const String kManagedDatabaseConnectCommand = '__managed_connect__';
+
+final class _ServerEntry {
+  _ServerEntry(this.isolate, this.managedAddress);
+  final DriftIsolate isolate;
+  final int? managedAddress;
+}
 
 final class MultiDatabaseServer {
-  final Map<String, DriftIsolate> _activeIsolates = {};
+  MultiDatabaseServer() : _shutdownOverride = null {
+    _listen();
+  }
+
+  @visibleForTesting
+  MultiDatabaseServer.withShutdownForTesting(this._shutdownOverride) {
+    _listen();
+  }
+
+  final Future<void> Function(DriftIsolate)? _shutdownOverride;
+  @visibleForTesting
+  SendPort get connectPortForTesting => _receiveConnections.sendPort;
+  @visibleForTesting
+  void closeForTesting() => _receiveConnections.close();
+
+  final Map<String, _ServerEntry> _activeIsolates = {};
+  final Set<String> _uncertainShutdown = {};
 
   /// Release chains in progress, by database name. See [_release].
   final Map<String, Future<void>> _releasesInFlight = {};
 
   final ReceivePort _receiveConnections = ReceivePort();
 
-  MultiDatabaseServer() {
+  void _listen() {
     _receiveConnections.listen((message) {
       if (message is! List) {
         Log.e("Expected to receive a list");
@@ -40,6 +65,21 @@ final class MultiDatabaseServer {
           return;
         }
         unawaited(_release(name, ack));
+        return;
+      }
+
+      if (message.length == 4 && message[0] == kManagedDatabaseConnectCommand) {
+        final name = message[1];
+        final port = message[2];
+        final address = message[3];
+        if (name is! String ||
+            port is! SendPort ||
+            address is! int ||
+            address <= 0) {
+          if (port is SendPort) port.send(false);
+          return;
+        }
+        unawaited(_connect(name, port, managedAddress: address));
         return;
       }
 
@@ -61,16 +101,54 @@ final class MultiDatabaseServer {
         return;
       }
 
-      final isolate = _activeIsolates.putIfAbsent(name, () {
-        return DriftIsolate.inCurrent(
-          serialize: true,
-          // obviously you can pass a path instead of a name and use that to open the right NativeDatabase
-          () => NativeDatabase(File(name), setup: _applyJournalMode),
-        );
-      });
-
-      port.send(isolate.connectPort);
+      unawaited(_connect(name, port));
     });
+  }
+
+  Future<void> _connect(
+    String name,
+    SendPort port, {
+    int? managedAddress,
+  }) async {
+    try {
+      // A new physical owner may not be created until shutdown of the old one
+      // has been positively acknowledged. This also covers delayed connects.
+      final release = _releasesInFlight[name];
+      if (release != null) await release;
+      if (_uncertainShutdown.contains(name)) {
+        port.send(false);
+        return;
+      }
+      final entry = _activeIsolates[name];
+      if (entry != null && entry.managedAddress != managedAddress) {
+        port.send(false);
+        return;
+      }
+      final active =
+          entry ??
+          _ServerEntry(
+            DriftIsolate.inCurrent(
+              serialize: true,
+              () => NativeDatabase(
+                File(name),
+                setup: (db) {
+                  _applyJournalMode(db);
+                  if (managedAddress != null) {
+                    ManagedCommitAuthority.verifyNativeAvailable();
+                    db.commitFilter = () =>
+                        ManagedCommitAuthority.allowCommit(managedAddress);
+                  }
+                },
+              ),
+            ),
+            managedAddress,
+          );
+      _activeIsolates[name] = active;
+      port.send(active.isolate.connectPort);
+    } catch (error, stackTrace) {
+      Log.onError(error, stackTrace);
+      port.send(false);
+    }
   }
 
   /// Rollback-journal mode, stated rather than inherited.
@@ -93,28 +171,14 @@ final class MultiDatabaseServer {
     db.execute('PRAGMA journal_mode = DELETE;');
   }
 
-  /// Shuts down the drift server for [name] and **evicts it from the map**.
-  ///
-  /// The eviction is not tidiness, it is the whole correctness requirement.
-  /// `_activeIsolates` is a `putIfAbsent` cache: shutting a server down without
-  /// removing its entry leaves the dead server in the map, the next connect
-  /// returns it, and `serve()` throws `StateError` — so that account's database
-  /// never reopens until the process restarts. A release that half-works is
-  /// strictly worse than no release at all, which is why shutdown and eviction
-  /// ship together.
-  ///
-  /// Evicting *first* also means a connect racing this release creates a fresh
-  /// server rather than adopting the one being torn down.
+  /// Shuts down the drift server for [name] and evicts it only after success.
+  /// A failed or uncertain shutdown retains the old physical owner and blocks
+  /// replacement. A connect arriving during shutdown waits for settlement.
   Future<void> _release(String name, SendPort ack) async {
     // Serialised per name. `_release` is dispatched with `unawaited`, so a
     // second release message for the same name is processed during the first
-    // one's `await`: it finds the entry already evicted and acknowledges
-    // success while the first shutdown is still running, and the caller
-    // records a release that has not happened. Waiting for the one in flight
-    // and THEN reading the map keeps the answer true in both interleavings -
-    // including a connect that lands between the two, which rebuilds the
-    // server and which this release must then shut down rather than report
-    // the earlier call's result for.
+    // one's `await`. Waiting for the in-flight shutdown before inspecting the
+    // entry keeps both acknowledgements truthful.
     final inFlight = _releasesInFlight[name];
     final completer = Completer<void>();
     _releasesInFlight[name] = completer.future;
@@ -132,8 +196,8 @@ final class MultiDatabaseServer {
   }
 
   Future<void> _releaseNow(String name, SendPort ack) async {
-    final isolate = _activeIsolates.remove(name);
-    if (isolate == null) {
+    final entry = _activeIsolates[name];
+    if (entry == null) {
       // Nothing open for this database. Releasing twice, or releasing something
       // never opened, is not an error - the caller wants "not holding it", and
       // that is already true.
@@ -142,12 +206,19 @@ final class MultiDatabaseServer {
     }
 
     try {
-      await isolate.shutdownAll();
+      final shutdown = _shutdownOverride;
+      if (shutdown == null) {
+        await entry.isolate.shutdownAll();
+      } else {
+        await shutdown(entry.isolate);
+      }
+      _activeIsolates.remove(name);
+      _uncertainShutdown.remove(name);
       ack.send(true);
     } catch (error, stackTrace) {
-      // The entry is already evicted, so the next connect will build a fresh
-      // server regardless. Report failure so the caller does not record a
-      // release that may not have completed.
+      // Retain the physical owner until shutdown is confirmed. A replacement
+      // would otherwise receive writes while the old executor may still run.
+      _uncertainShutdown.add(name);
       Log.w("Failed to shut down database server");
       Log.onError(error, stackTrace);
       ack.send(false);
@@ -228,14 +299,48 @@ class DatabaseIsolate {
     }
 
     final response = ReceivePort();
+    try {
+      connectToServer!.send([databaseName, response.sendPort]);
 
-    connectToServer!.send([databaseName, response.sendPort]);
-
-    final connectPort = await response.first as SendPort;
-    if (trackForRelease) {
-      _connected.add(databaseName);
+      final answer = await response.first;
+      if (answer is! SendPort) {
+        throw StateError('Database owner unavailable or shutdown unsettled');
+      }
+      final connectPort = answer;
+      if (trackForRelease) {
+        _connected.add(databaseName);
+      }
+      return DriftIsolate.fromConnectPort(
+        connectPort,
+        serialize: true,
+      ).connect();
+    } finally {
+      response.close();
     }
-    return DriftIsolate.fromConnectPort(connectPort, serialize: true).connect();
+  }
+
+  static Future<DatabaseConnection> connectManaged(
+    String databaseName,
+    int authorityAddress,
+  ) async {
+    if (connectToServer == null) await start();
+    final response = ReceivePort();
+    try {
+      connectToServer!.send([
+        kManagedDatabaseConnectCommand,
+        databaseName,
+        response.sendPort,
+        authorityAddress,
+      ]);
+      final answer = await response.first;
+      if (answer is! SendPort) {
+        throw StateError('Managed database owner unavailable or unsettled');
+      }
+      _connected.add(databaseName);
+      return DriftIsolate.fromConnectPort(answer, serialize: true).connect();
+    } finally {
+      response.close();
+    }
   }
 
   /// Releases the drift server for [databaseName] so no file handle or lock is

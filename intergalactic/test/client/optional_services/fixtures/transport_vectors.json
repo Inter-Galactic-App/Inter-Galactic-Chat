@@ -1,0 +1,20 @@
+{
+  "policy": "inactive-metadata-only",
+  "host": "optional-service.example.test",
+  "cases": [
+    {"name":"metadata", "status":200, "body":"{\"ok\":true}", "accept":true},
+    {"name":"redirect-same", "status":302, "headers":"Location: https://optional-service.example.test/other\r\n", "body":"{}", "accept":false},
+    {"name":"redirect-other", "status":307, "headers":"Location: https://wrong.example.test/other\r\n", "body":"{}", "accept":false},
+    {"name":"gzip", "status":200, "headers":"Content-Encoding: gzip\r\n", "body":"{}", "accept":false},
+    {"name":"brotli", "status":200, "headers":"Content-Encoding: br\r\n", "body":"{}", "accept":false},
+    {"name":"duplicate-key", "status":200, "body":"{\"a\":1,\"\\u0061\":2}", "accept":false},
+    {"name":"cookie", "status":200, "headers":"Set-Cookie: synthetic=never-reuse\r\n", "body":"{}", "accept":true},
+    {"name":"oversized-header", "status":200, "headerPadding":33000, "body":"{}", "accept":false},
+    {"name":"chunked-body-overflow", "status":200, "chunkedSize":65537, "accept":false},
+    {"name":"wire-overflow", "status":200, "interimCount":4500, "body":"{}", "accept":false},
+    {"name":"false-length", "status":200, "declaredLength":500, "body":"{}", "accept":false},
+    {"name":"malformed-utf8", "status":200, "invalidUtf8":true, "accept":false}
+  ],
+  "settlement": ["held-dns", "held-connect", "late-connected-socket", "shutdown", "changed-generation"],
+  "trust": ["matching-san", "wrong-san", "expired", "empty-trust"]
+}

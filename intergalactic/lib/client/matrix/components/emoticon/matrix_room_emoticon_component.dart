@@ -80,6 +80,7 @@ class MatrixRoomEmoticonComponent extends MatrixEmoticonComponent
     TimelineEvent? inReplyTo,
   ) async {
     if (sticker is! MatrixEmoticon) return null;
+    room.requireEncryptedSendAvailability();
 
     var image = await ImageUtils.imageProviderToImage(sticker.image);
 
@@ -123,6 +124,7 @@ class MatrixRoomEmoticonComponent extends MatrixEmoticonComponent
       },
     };
 
+    room.requireEncryptedSendAvailability();
     var id = await room.matrixRoom.sendEvent(
       content,
       type: preferences.stickerCompatibilityMode.value

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intergalactic/client/bug_report/bug_report_models.dart';
 import 'package:intergalactic/client/bug_report/pending_crash_report.dart';
@@ -8,6 +9,9 @@ import 'package:intergalactic/debug/log.dart';
 import 'package:intergalactic/ui/navigation/adaptive_dialog.dart';
 import 'package:intergalactic/ui/pages/settings/categories/help/report_bug_page.dart';
 import 'package:tiamat/tiamat.dart' as tiamat;
+
+bool get _usePreRestartLogs =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
 
 class CrashReportPrompt extends StatefulWidget {
   const CrashReportPrompt({
@@ -81,8 +85,12 @@ class _CrashReportPromptState extends State<CrashReportPrompt> {
       context,
       initialTitle: 'Crash after previous app run',
       initialSeverity: BugReportSeverity.critical,
-      initialReproductionSteps:
-          'Inter Galactic offered this report after detecting an unhandled error from the previous app run.',
+      initialCategory: report.isWindowsDisplayShareAudioGuard
+          ? BugReportCategory.streaming
+          : null,
+      initialReproductionSteps: report.isWindowsDisplayShareAudioGuard
+          ? 'Windows display sharing with system audio was guarded when the previous run ended.'
+          : 'Inter Galactic offered this report after detecting an error or an unfinished operation from the previous app run.',
       initialExpectedBehavior: 'The app should stay open without crashing.',
       initialActualBehavior: [
         'Detected crash:',
@@ -90,9 +98,25 @@ class _CrashReportPromptState extends State<CrashReportPrompt> {
         '',
         'Captured details:',
         report.details,
+        if (report.isWindowsDisplayShareAudioGuard) ...[
+          '',
+          'This guard stays armed while system-audio capture is active. '
+              'Its timestamp records the start of the guarded capture. '
+              'The exact exit time and faulting component are unknown.',
+        ],
       ].join('\n'),
       includeLogs: true,
       includeDiagnostics: true,
+      collectLiveCallDiagnostics: !_usePreRestartLogs,
+      logLoader: _usePreRestartLogs
+          ? ({int maxFileBytes = 64 * 1024}) => Log.preRestartCrashText(
+              report: report,
+              maxFileBytes: maxFileBytes,
+            )
+          : null,
+      reportNotice: _usePreRestartLogs
+          ? 'Include logs adds the available log tail saved before this restart.'
+          : null,
     );
   }
 }
@@ -112,7 +136,9 @@ class _CrashReportPromptContent extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         tiamat.Text.body(
-          'Inter Galactic saved a redacted crash summary and recent diagnostic logs from the previous run. You can review the full report before anything is sent.',
+          _usePreRestartLogs
+              ? 'Inter Galactic saved a crash summary. You can review the retained pre-restart logs, when available, before sending.'
+              : 'Inter Galactic saved a crash summary. You can review the full report before anything is sent.',
           softwrap: true,
         ),
         const SizedBox(height: 12),

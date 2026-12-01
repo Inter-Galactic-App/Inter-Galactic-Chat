@@ -901,7 +901,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Notification Extension/InterGalactic Notification Extension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				DEVELOPMENT_TEAM = 8RSRT93XU9;
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -1099,7 +1099,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Broadcast Extension/InterGalactic Broadcast Extension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				ENABLE_DEBUG_DYLIB = NO;
 				INFOPLIST_FILE = "InterGalactic Broadcast Extension/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
@@ -1126,7 +1126,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Broadcast Extension/InterGalactic Broadcast Extension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				INFOPLIST_FILE = "InterGalactic Broadcast Extension/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -1151,7 +1151,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Broadcast Extension/InterGalactic Broadcast Extension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				DEVELOPMENT_TEAM = 8RSRT93XU9;
 				INFOPLIST_FILE = "InterGalactic Broadcast Extension/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
@@ -1177,7 +1177,7 @@
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Share Extension/InterGalactic Share Extension.entitlements";
 				DEVELOPMENT_TEAM = 8RSRT93XU9;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				ENABLE_DEBUG_DYLIB = NO;
 				INFOPLIST_FILE = "InterGalactic Share Extension/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
@@ -1204,7 +1204,7 @@
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Share Extension/InterGalactic Share Extension.entitlements";
 				DEVELOPMENT_TEAM = 8RSRT93XU9;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				ENABLE_DEBUG_DYLIB = NO;
 				INFOPLIST_FILE = "InterGalactic Share Extension/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
@@ -1231,7 +1231,7 @@
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Share Extension/InterGalactic Share Extension.entitlements";
 				DEVELOPMENT_TEAM = 8RSRT93XU9;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				ENABLE_DEBUG_DYLIB = NO;
 				INFOPLIST_FILE = "InterGalactic Share Extension/Info.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
@@ -1303,7 +1303,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Notification Extension/InterGalactic Notification Extension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				DEVELOPMENT_TEAM = 8RSRT93XU9;
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -1338,7 +1338,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_ENTITLEMENTS = "InterGalactic Notification Extension/InterGalactic Notification Extension.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1011;
+				CURRENT_PROJECT_VERSION = 1012;
 				DEVELOPMENT_TEAM = 8RSRT93XU9;
 				ENABLE_DEBUG_DYLIB = NO;
 				GENERATE_INFOPLIST_FILE = NO;

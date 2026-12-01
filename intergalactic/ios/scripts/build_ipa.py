@@ -126,7 +126,8 @@ def build_environment(source, commit, flutter, defines, inherited=None):
     for key in (*OPTIONS, "KLIPY_API_KEY", "ALLOW_DIRECT_KLIPY_API_KEY",
                 "DISABLE_MANAGED_GIF_RELAY", "INTERGALACTIC_BUILD_RELEASE_NO_PUB",
                 "DART_DEFINES", "IOS_NOTIFICATION_DEBUG_HARNESS_SWIFT_FLAG",
-                "IG_E8_REQUIRE_POD_LINK", "FLUTTER_BUILD_NAME", "FLUTTER_BUILD_NUMBER"):
+                "IG_E8_REQUIRE_POD_LINK", "FLUTTER_BUILD_NAME", "FLUTTER_BUILD_NUMBER",
+                "ENABLE_IOS_NSE_KEY_REPAIR"):
         env.pop(key, None)
     for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "XCODE_XCCONFIG_FILE",
                 "CFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT"):
@@ -190,8 +191,11 @@ class XcodeBinding:
         return tuple(f"{key}={value}" for key, value in self.roots.items())
 
 
-def build_command(kind, app, commit, version, config, flutter, dart, export_method):
+def build_command(kind, app, commit, version, config, flutter, dart, export_method,
+                  *, enable_ios_nse_key_repair=False):
     if kind == "ipa":
+        if enable_ios_nse_key_repair:
+            fail("NSE key repair is development-app only")
         args = [dart, "run", "scripts/build_release.dart", "--platform", "ios",
                 "--version_tag", f"v{version}", "--git_hash", commit,
                 "--ios_export_method", export_method, "--skip_flutter_pub"]
@@ -205,6 +209,7 @@ def build_command(kind, app, commit, version, config, flutter, dart, export_meth
             f"--build-name={name}", f"--build-number={number}",
             "--dart-define=BUILD_MODE=release", "--dart-define=PLATFORM=ios",
             f"--dart-define=GIT_HASH={commit}", f"--dart-define=VERSION_TAG=v{version}",
+            f"--dart-define=ENABLE_IOS_NSE_KEY_REPAIR={str(enable_ios_nse_key_repair).lower()}",
             *[f"--dart-define={key}={value}" for key, value in config["defines"].items()
               if value or key == "GIF_API_BASE_URL"]]
 
@@ -761,7 +766,8 @@ def run_product(binding, args, receipt_path, plan, invocation):
     command(args, cwd=binding.app / "intergalactic", env=binding.env)
 
 
-def verify_defines(xcconfig, config, commit, version):
+def verify_defines(xcconfig, config, commit, version, *, kind="ipa",
+                   enable_ios_nse_key_repair=False):
     encoded = re.findall(r"^DART_DEFINES=(.+)$", xcconfig, re.M)
     if len(encoded) != 1:
         fail("one generated Dart define set is required")
@@ -771,6 +777,10 @@ def verify_defines(xcconfig, config, commit, version):
         fail("duplicate generated Dart define")
     expected = dict(config["defines"], BUILD_MODE="release", PLATFORM="ios",
                     GIT_HASH=commit, VERSION_TAG=f"v{version}")
+    if kind == "development-app":
+        expected["ENABLE_IOS_NSE_KEY_REPAIR"] = str(enable_ios_nse_key_repair).lower()
+    elif enable_ios_nse_key_repair:
+        fail("NSE key repair is development-app only")
     # build_release.dart omits empty optional defines. Defaults in BuildConfig
     # remain visible to runtime; record these as absent rather than fabricating
     # that the define was emitted by the build.
@@ -804,9 +814,13 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--kind", choices=("ipa", "development-app"), default="ipa")
+    parser.add_argument("--enable-ios-nse-key-repair", action="store_true",
+                        help="Opt in to the fenced key writer in development-app builds only")
     parser.add_argument("--export-method", choices=("app-store", "ad-hoc", "development"), default="app-store")
     parser.add_argument("--phase", choices=("plan", "prepare", "build"), default="plan")
     args = parser.parse_args()
+    if args.enable_ios_nse_key_repair and args.kind != "development-app":
+        fail("NSE key repair is development-app only")
     config = load_config(args.config)
     version = source_identity(REPO, args.commit)
     output = args.output.expanduser().resolve()
@@ -818,6 +832,7 @@ def main():
             "mode": "release" if args.kind == "ipa" else "profile",
             "export_method": args.export_method if args.kind == "ipa" else "device-app",
             "config_sha256": sha(args.config), "configuration": config,
+            "enable_ios_nse_key_repair": args.enable_ios_nse_key_repair,
             "status": "planned; no build"}
     if args.phase == "plan":
         print(json.dumps(plan, indent=2, sort_keys=True))
@@ -857,7 +872,9 @@ def main():
     receipt_path = output / "build-receipt.json"
     receipt_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
     if args.phase == "build":
-        args_list = build_command(args.kind, app, args.commit, version, config, flutter, dart, args.export_method)
+        args_list = build_command(args.kind, app, args.commit, version, config, flutter, dart,
+                                  args.export_method,
+                                  enable_ios_nse_key_repair=args.enable_ios_nse_key_repair)
         plan["status"] = "build started; artifact verification pending"
         receipt_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
         command([sys.executable, str(recipe_dir / "verify_ios_patch.py")], env=env)
@@ -877,7 +894,8 @@ def main():
                 fail("CargoKit bytes changed during final export")
             plan["cargokit"] = measured
             xcconfig = (app / "intergalactic/ios/Flutter/Generated.xcconfig").read_text()
-            return verify_defines(xcconfig, config, args.commit, version)
+            return verify_defines(xcconfig, config, args.commit, version, kind=args.kind,
+                                  enable_ios_nse_key_repair=args.enable_ios_nse_key_repair)
         plan["build_command"] = args_list
         artifact = (finish_ipa(binding, output, version, args.export_method, plan, receipt_path, postflight)
                     if args.kind == "ipa" else capture_artifact(app, output, version, args.kind, args.export_method))

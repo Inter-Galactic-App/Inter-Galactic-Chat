@@ -1,0 +1,15 @@
+{
+  "authority": {"version": 1, "server_name": "example.org:8448", "manifest_url": "https://example.org/ig/v1/services", "allowed_origins": ["https://relay.example.org"]},
+  "manifest": {
+    "schema": "space.ourgalaxy.intergalactic.services", "version": 1,
+    "server_name": "example.org:8448", "revision": "relay-fixture-1", "cache_ttl_seconds": 300,
+    "capabilities": {
+      "gif": {
+        "enabled": true, "protocol": "ig.gif.v2", "endpoint": "https://relay.example.org/ig/v1/gif-relay/search", "auth": "none",
+        "attribution": {"provider_id": "klipy", "policy_revision": "klipy.relay-link.v1", "search_label": "Search KLIPY", "provider_label": "KLIPY"},
+        "media_delivery": "direct-provider",
+        "reporting": {"protocol": "ig.gif.share.v1", "endpoint": "https://relay.example.org/ig/v1/gif-share"}
+      }
+    }
+  }
+}

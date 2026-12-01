@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:intergalactic/client/matrix/database/app_group/app_group_storage.dart';
 import 'package:intergalactic/client/matrix/database/app_group/drift_app_group_migration.dart';
+
 import 'package:intergalactic/config/app_config.dart';
 import 'package:intergalactic/config/app_globals.dart';
 import 'package:intergalactic/config/platform_utils.dart';
@@ -51,6 +52,10 @@ class DriftDatabaseLocation {
     if (!(platformIsIOS ?? PlatformUtils.isIOS)) {
       return;
     }
+    // A repeated preparation must not retain a prior App Group answer when
+    // this attempt cannot obtain the container or complete migration.
+    _appGroupDriftRoot = null;
+    _migration = null;
     if (await AppConfig.hasDevProfileOverride()) {
       Log.i(
         'App Group migration skipped: dev profile override active',

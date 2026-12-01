@@ -16,6 +16,12 @@ class PendingCrashReport {
   final String summary;
   final String details;
 
+  static const _windowsDisplayShareAudioSource =
+      'share-session-native-shared-audio-';
+
+  bool get isWindowsDisplayShareAudioGuard =>
+      source.startsWith(_windowsDisplayShareAudioSource);
+
   factory PendingCrashReport.nativeCallJoinGuard({
     required String source,
     required String callKind,
@@ -41,17 +47,21 @@ class PendingCrashReport {
     required String actionKind,
     DateTime? occurredAt,
   }) {
+    final captureLifetime = source.startsWith(_windowsDisplayShareAudioSource);
     return _nativeCallGuardReport(
       source: source,
       kindLabel: 'Call action',
       kindValue: actionKind.trim().isEmpty ? 'call action' : actionKind,
       guardTitle: 'Native call action crash guard',
-      explanation:
-          'Inter Galactic wrote this marker before entering native WebRTC/LiveKit '
-          'call action work and clears it after Dart observes a successful or '
-          'handled failed completion. If this marker is offered on next launch, '
-          'the previous run likely ended during native call action work before '
-          'Dart could capture a stack trace.',
+      remainedArmed: captureLifetime,
+      explanation: captureLifetime
+          ? 'This marker is written before Windows system-audio capture starts '
+                'and stays armed during active capture until it stops.'
+          : 'Inter Galactic wrote this marker before entering native WebRTC/LiveKit '
+                'call action work and clears it after Dart observes a successful or '
+                'handled failed completion. If this marker is offered on next launch, '
+                'the previous run likely ended during native call action work before '
+                'Dart could capture a stack trace.',
       occurredAt: occurredAt,
     );
   }
@@ -62,12 +72,14 @@ class PendingCrashReport {
     required String kindValue,
     required String guardTitle,
     required String explanation,
+    bool remainedArmed = false,
     DateTime? occurredAt,
   }) {
     final safeSource = _redact(source.trim().isEmpty ? 'unknown' : source);
     final safeKind = _limitLine(_redact(kindValue), 80);
     final timestamp = (occurredAt ?? DateTime.now()).toUtc();
-    final summary = '$guardTitle: $safeKind did not complete';
+    final outcome = remainedArmed ? 'guard remained armed' : 'did not complete';
+    final summary = '$guardTitle: $safeKind $outcome';
     final details = [
       guardTitle,
       'Crash source: $safeSource',

@@ -1,3 +1,5 @@
+import 'package:device_info_plus/device_info_plus.dart';
+import 'package:device_info_plus_platform_interface/device_info_plus_platform_interface.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intergalactic/client/bug_report/bug_report_models.dart';
@@ -22,6 +24,43 @@ Widget _host({
 }
 
 void main() {
+  for (final includeLogs in [true, false]) {
+    testWidgets('report preview respects retained log opt-in: $includeLogs', (
+      tester,
+    ) async {
+      final originalDeviceInfo = DeviceInfoPlatform.instance;
+      DeviceInfoPlatform.instance = _ReportDeviceInfoPlatform();
+      addTearDown(() => DeviceInfoPlatform.instance = originalDeviceInfo);
+      var loads = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ReportBugPage(
+                initialTemplate: BugReportTemplate.callStreamLogs,
+                initialIncludeLogs: includeLogs,
+                initialIncludeDiagnostics: false,
+                logLoader: ({int maxFileBytes = 0}) async {
+                  loads++;
+                  return 'retained streaming breadcrumb';
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      final preview = find.text('Preview Report');
+      await tester.ensureVisible(preview);
+      await tester.tap(preview);
+      await tester.pumpAndSettle();
+      expect(loads, includeLogs ? 1 : 0);
+      expect(
+        find.textContaining('retained streaming breadcrumb'),
+        includeLogs ? findsOneWidget : findsNothing,
+      );
+    });
+  }
+
   testWidgets('guided form shows plain-language severity labels', (
     tester,
   ) async {
@@ -218,4 +257,17 @@ void main() {
       findsOneWidget,
     );
   });
+}
+
+class _ReportWindowsInfo implements WindowsDeviceInfo {
+  @override
+  Map<String, dynamic> get data => {'productName': 'Test Windows'};
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ReportDeviceInfoPlatform extends DeviceInfoPlatform {
+  @override
+  Future<BaseDeviceInfo> deviceInfo() async => _ReportWindowsInfo();
 }
