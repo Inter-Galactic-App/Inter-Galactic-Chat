@@ -9,69 +9,57 @@ scan_paths=(
   "docs/"
 )
 
-declare -a files_to_check=()
-declare -a changed_files=()
-
-collect_changed_files() {
-  local base_ref="$1"
-  local head_ref="$2"
-
-  if ! git rev-parse --verify "$base_ref" >/dev/null 2>&1; then
-    echo "Base ref not available: $base_ref" >&2
-    return 1
-  fi
-  if ! git rev-parse --verify "$head_ref" >/dev/null 2>&1; then
-    echo "Head ref not available: $head_ref" >&2
-    return 1
-  fi
-
-  while IFS= read -r path; do
-    changed_files+=("$path")
-  done < <(git diff --name-only --diff-filter=ACMRT "$base_ref...$head_ref")
-}
-
-if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]]; then
-  base_ref="${GITHUB_BASE_SHA:-}"
-  head_ref="${GITHUB_HEAD_SHA:-}"
-
-  if [[ -n "$base_ref" && -n "$head_ref" ]]; then
-    collect_changed_files "$base_ref" "$head_ref" || true
-  fi
-
-  if [[ ${#changed_files[@]} -eq 0 ]] && [[ -n "${GITHUB_BASE_REF:-}" && -n "${GITHUB_HEAD_REF:-}" ]]; then
-    base_ref="origin/${GITHUB_BASE_REF}"
-    head_ref="origin/${GITHUB_HEAD_REF}"
-    collect_changed_files "$base_ref" "$head_ref" || true
-  fi
-elif [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
-  # Push events may include many single-file edits; fall back to latest commit
-  # change set. If that commit base is unavailable, we will run a full docs pass.
-  collect_changed_files "HEAD~1" "HEAD" || true
-fi
-
-if [[ ${#changed_files[@]} -gt 0 ]]; then
-  for path in "${changed_files[@]}"; do
-    files_to_check+=("$path")
-  done
-fi
-
-candidate_paths=()
-for candidate in "${files_to_check[@]}"; do
-  for base in "${scan_paths[@]}"; do
-    if [[ "$candidate" == "$base"* ]]; then
-      candidate_paths+=("$candidate")
-      break
-    fi
-  done
-done
-
-if [[ ${#candidate_paths[@]} -eq 0 ]]; then
-  # A workflow-only change or manual run must scan the docs, not skip dirs.
-  mapfile -d '' -t candidate_paths < <(git ls-files -z -- "${scan_paths[@]}")
-fi
-
 pattern_file="$(mktemp)"
 trap 'rm -f "$pattern_file"' EXIT
+
+resolve_commit() {
+  [[ -n "$1" ]] && git rev-parse --verify --end-of-options "$1^{commit}" 2>/dev/null
+}
+
+collect_changed_files() {
+  local base head before after
+  case "${GITHUB_EVENT_NAME:-}" in
+    push)
+      before="${GITHUB_PUSH_BEFORE_SHA:-}"
+      after="${GITHUB_PUSH_AFTER_SHA:-}"
+      local full_oid='^([0-9a-f]{40}|[0-9a-f]{64})$'
+      [[ "$before" =~ $full_oid && "$after" =~ $full_oid ]] || return 1
+      [[ "$before" == "$(resolve_commit "$before")" &&
+         "$after" == "$(resolve_commit "$after")" &&
+         "$after" == "$(resolve_commit HEAD)" ]] || return 1
+      # Missing history or a non-fast-forward update needs a full scan.
+      git merge-base --is-ancestor "$before" "$after" 2>/dev/null || return 1
+      git diff --no-ext-diff --name-only -z --diff-filter=ACMRT \
+        "$before" "$after" -- "${scan_paths[@]}" 2>/dev/null
+      ;;
+    pull_request)
+      if [[ -n "${GITHUB_BASE_SHA:-}" && -n "${GITHUB_HEAD_SHA:-}" ]]; then
+        base="$(resolve_commit "$GITHUB_BASE_SHA")" || return 1
+        head="$(resolve_commit "$GITHUB_HEAD_SHA")" || return 1
+      elif [[ -n "${GITHUB_BASE_REF:-}" && -n "${GITHUB_HEAD_REF:-}" ]]; then
+        base="$(resolve_commit "origin/$GITHUB_BASE_REF")" || return 1
+        head="$(resolve_commit "origin/$GITHUB_HEAD_REF")" || return 1
+      else
+        return 1
+      fi
+      git diff --no-ext-diff --name-only -z --diff-filter=ACMRT \
+        "$base...$head" -- "${scan_paths[@]}" 2>/dev/null
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Check Git's status before consuming its output; a failed diff may emit a
+# partial file list. Reuse the temporary file for the patterns after reading it.
+if ! collect_changed_files > "$pattern_file" || [[ ! -s "$pattern_file" ]]; then
+  # Manual runs, workflow-only changes and unreliable ranges scan all tracked docs.
+  if ! git ls-files -z -- "${scan_paths[@]}" > "$pattern_file" 2>/dev/null; then
+    echo "Unable to enumerate tracked documentation for the docs secret scan." >&2
+    exit 1
+  fi
+fi
+mapfile -d '' -t candidate_paths < "$pattern_file"
+
 cat > "$pattern_file" <<'EOF'
 (sk|pk)_(live|publishable|secret)_[A-Za-z0-9]{20,}
 (sk|pk)_[A-Za-z0-9]{36,}
@@ -106,7 +94,11 @@ for file in "${candidate_paths[@]}"; do
         continue
       fi
       ((findings += 1))
-      echo "[Potential secret found] ${file}:${line_no}"
+      if [[ "$file" == *[[:cntrl:]]* ]]; then
+        printf '[Potential secret found] %q:%s\n' "$file" "$line_no"
+      else
+        printf '[Potential secret found] %s:%s\n' "$file" "$line_no"
+      fi
     fi
   done < <(grep -n -E -i -f "$pattern_file" "$file" || true)
 done
